@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Download,
@@ -12,6 +12,8 @@ import {
   Fingerprint,
   Smartphone,
   Lock,
+  Copy,
+  AlertCircle,
 } from 'lucide-react';
 import {
   Product,
@@ -19,7 +21,15 @@ import {
   StoreSettings,
   UtangPaymentTransaction,
 } from '../types/pos';
-import { CLOUD_STORAGE_KEYS, PosDeviceRecord } from '../services/cloudSync';
+import {
+  CloudSyncState,
+  PosDeviceRecord,
+  SAMPLE_GOOGLE_APPS_SCRIPT_CODE,
+  getStoredApiUrl,
+  isCloudConfigured,
+  setStoredApiUrl,
+  testCloudConnection,
+} from '../services/cloudSync';
 
 interface SettingsBackupModalProps {
   isOpen: boolean;
@@ -36,13 +46,11 @@ interface SettingsBackupModalProps {
     settings?: StoreSettings;
   }) => void;
   onResetSampleData: () => void;
-  cloudUserEmail?: string | null;
-  cloudSyncState?: 'LOCAL_ONLY' | 'SYNCING' | 'CLOUD_SAVED' | 'ERROR';
-  lastSavedTime?: string;
-  onSignInCloud?: () => void;
-  onSignOutCloud?: () => void;
-  onSyncCloudNow?: () => void;
-  onPullCloudNow?: () => void;
+  cloudSyncState?: CloudSyncState;
+  lastSavedTime?: string | null;
+  onCloudUrlChanged?: (newUrl: string) => void;
+  onSyncCloudNow?: () => Promise<void>;
+  onPullCloudNow?: () => Promise<void>;
   currentDeviceId?: string;
   registeredDevices?: PosDeviceRecord[];
   onApproveDevice?: (device: PosDeviceRecord) => Promise<void>;
@@ -61,8 +69,9 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
   utangPayments,
   onRestoreBackup,
   onResetSampleData,
-  cloudSyncState = 'CLOUD_SAVED',
+  cloudSyncState = 'UNCONFIGURED',
   lastSavedTime,
+  onCloudUrlChanged,
   onSyncCloudNow,
   onPullCloudNow,
   currentDeviceId,
@@ -73,28 +82,79 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
   onLockCurrentDevice,
 }) => {
   const [formState, setFormState] = useState<StoreSettings>(settings);
-  const [gasWebhookUrl, setGasWebhookUrl] = useState<string>(() => {
-    try {
-      return localStorage.getItem(CLOUD_STORAGE_KEYS.GAS_WEBHOOK_URL) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [apiUrl, setApiUrl] = useState<string>(() => getStoredApiUrl());
+  const [isTesting, setIsTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [showCodeSnippet, setShowCodeSnippet] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    if (isOpen) {
+      setFormState(settings);
+      setApiUrl(getStoredApiUrl());
+    }
+  }, [isOpen, settings]);
+
   if (!isOpen) return null;
+
+  const hasCloudUrl = isCloudConfigured(apiUrl);
+
+  const handleSaveCloudUrl = () => {
+    const cleaned = apiUrl.trim();
+    setStoredApiUrl(cleaned);
+    onCloudUrlChanged?.(cleaned);
+    setTestResult({
+      success: true,
+      message: cleaned
+        ? 'Google Apps Script Cloud URL saved! Auto-sync is now active.'
+        : 'Cloud URL cleared. App will save locally until a URL is added.',
+    });
+    setTimeout(() => setTestResult(null), 4000);
+  };
+
+  const handleClearCloudUrl = () => {
+    setApiUrl('');
+    setStoredApiUrl('');
+    onCloudUrlChanged?.('');
+    setTestResult({
+      success: true,
+      message: 'Cloud URL cleared. Running in offline local cache mode.',
+    });
+    setTimeout(() => setTestResult(null), 3500);
+  };
+
+  const handleTestConnection = async () => {
+    setIsTesting(true);
+    setTestResult(null);
+    const cleaned = apiUrl.trim();
+    setStoredApiUrl(cleaned);
+    onCloudUrlChanged?.(cleaned);
+    const result = await testCloudConnection(cleaned);
+    setTestResult(result);
+    setIsTesting(false);
+  };
+
+  const handleCopyAppsScript = async () => {
+    try {
+      await navigator.clipboard.writeText(SAMPLE_GOOGLE_APPS_SCRIPT_CODE);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 3000);
+    } catch {
+      setStatusMessage('Copy failed. Please highlight and copy the script code manually.');
+    }
+  };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    try {
-      localStorage.setItem(CLOUD_STORAGE_KEYS.GAS_WEBHOOK_URL, gasWebhookUrl.trim());
-    } catch {
-      // ignore storage errors
-    }
     onSaveSettings(formState);
-    setStatusMessage('Store & Cloud Auto-Save settings saved and pushed to Cloud.');
+    setStatusMessage(
+      isCloudConfigured()
+        ? 'Store & printer settings saved and synced to Google Sheets Cloud.'
+        : 'Store & printer settings saved locally.'
+    );
     setTimeout(() => setStatusMessage(null), 3000);
   };
 
@@ -173,7 +233,11 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
         if (parsed.settings) {
           setFormState(parsed.settings);
         }
-        setStatusMessage('Backup restored and auto-saved to Cloud.');
+        setStatusMessage(
+          isCloudConfigured()
+            ? 'Backup restored and synced to Google Sheets Cloud.'
+            : 'Backup restored to local storage.'
+        );
       } catch {
         setStatusMessage('Failed to parse JSON backup file.');
       }
@@ -181,6 +245,26 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
     reader.readAsText(file);
     e.target.value = '';
   };
+
+  const statusDotClass =
+    cloudSyncState === 'CLOUD_SAVED'
+      ? 'bg-emerald-500'
+      : cloudSyncState === 'SYNCING'
+      ? 'bg-amber-500 animate-pulse'
+      : cloudSyncState === 'UNCONFIGURED'
+      ? 'bg-neutral-400'
+      : 'bg-rose-500';
+
+  const statusHeading =
+    cloudSyncState === 'CLOUD_SAVED'
+      ? 'Real-time Google Sheets Auto-Sync Active'
+      : cloudSyncState === 'SYNCING'
+      ? 'Auto-Syncing with Google Apps Script...'
+      : cloudSyncState === 'UNCONFIGURED'
+      ? 'Local Storage Mode (Connect Google Sheet Below)'
+      : cloudSyncState === 'OFFLINE'
+      ? 'Offline Cache Active (LocalStorage)'
+      : 'Cloud Sync Error (Saved Safely Locally)';
 
   return (
     <div
@@ -197,7 +281,7 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
               id="settings-modal-title"
               className="text-base leading-6 font-semibold text-[#181818]"
             >
-              Receipt, Thermal Printer &amp; Cloud Auto-Save Settings
+              Receipt, Thermal Printer &amp; Google Sheets Cloud Sync
             </h2>
           </div>
           <button
@@ -218,58 +302,182 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
             </div>
           )}
 
-          {/* Dual-Tier L1 + L2 Cloud Auto-Save Card */}
-          <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/60 space-y-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <h3 className="text-sm leading-5 font-semibold text-[#181818]">
-                    Dual-Tier L1 + L2 Cloud Auto-Save (Always On)
-                  </h3>
+          {/* Google Sheets & Apps Script Live Cloud Sync Section */}
+          <div className="p-4 rounded-xl border border-neutral-200 bg-[#F6F6F4] space-y-4">
+            {/* Status Banner */}
+            <div className="p-3.5 rounded-xl border border-neutral-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
+                <div className={`w-3 h-3 rounded-full shrink-0 mt-1 sm:mt-0 ${statusDotClass}`} />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <Cloud className="w-4 h-4 text-[#181818] shrink-0" />
+                    <h3 className="text-sm leading-5 font-semibold text-[#181818]">
+                      {statusHeading}
+                    </h3>
+                  </div>
+                  <p className="text-xs leading-4 font-medium text-neutral-600 mt-0.5">
+                    {lastSavedTime && hasCloudUrl
+                      ? `Last auto-sync: ${lastSavedTime} · Auto-syncs every sale, stock edit, and Utang payment`
+                      : 'Instant local cache + automatic Google Sheets sync with zero quota limits.'}
+                  </p>
                 </div>
-                <p className="text-xs leading-4 font-medium text-neutral-700">
-                  <span className="text-emerald-700 font-semibold">
-                    {cloudSyncState === 'SYNCING'
-                      ? 'Syncing with Cloud Store...'
-                      : cloudSyncState === 'ERROR'
-                      ? 'Retrying Cloud Sync automatically...'
-                      : `Synced to Cloud (${lastSavedTime || 'active'})`}
-                  </span>{' '}
-                  · Instant L1 Local Cache + Automatic L2 Cloud Push &amp; 4-Trigger Reconciliation across all PCs, phones, and tablets.
-                </p>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 {onSyncCloudNow && (
                   <button
                     type="button"
-                    onClick={() => {
-                      onSyncCloudNow();
-                      setStatusMessage('Pushed this device state to Cloud Store.');
+                    disabled={!hasCloudUrl || cloudSyncState === 'SYNCING'}
+                    onClick={async () => {
+                      await onSyncCloudNow();
+                      setStatusMessage('Pushed this device state to Google Sheets Cloud.');
                       setTimeout(() => setStatusMessage(null), 3000);
                     }}
-                    className="inline-flex items-center gap-2 px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs leading-4 font-semibold rounded-lg whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#181818] hover:bg-[#272727] disabled:opacity-40 text-white text-xs leading-4 font-semibold rounded-lg whitespace-nowrap"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Sync Cloud Now</span>
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${cloudSyncState === 'SYNCING' ? 'animate-spin' : ''}`}
+                    />
+                    <span>Sync Now</span>
                   </button>
                 )}
                 {onPullCloudNow && (
                   <button
                     type="button"
-                    onClick={() => {
-                      onPullCloudNow();
-                      setStatusMessage('Pulled latest records from Cloud Store.');
+                    disabled={!hasCloudUrl || cloudSyncState === 'SYNCING'}
+                    onClick={async () => {
+                      await onPullCloudNow();
+                      setStatusMessage('Pulled latest records from Google Sheets Cloud.');
                       setTimeout(() => setStatusMessage(null), 3000);
                     }}
-                    className="inline-flex items-center gap-2 px-3 py-2 bg-white hover:bg-neutral-50 text-[#181818] border border-emerald-300 text-xs leading-4 font-semibold rounded-lg whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-neutral-50 disabled:opacity-40 text-[#181818] border border-neutral-300 text-xs leading-4 font-semibold rounded-lg whitespace-nowrap"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Pull from Cloud</span>
+                    <span>Pull</span>
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* CLOUD_API_URL Configuration */}
+            <div>
+              <label
+                htmlFor="cloud-api-url-input"
+                className="block text-xs leading-4 font-semibold text-neutral-700 mb-1.5"
+              >
+                Google Apps Script Web App URL (CLOUD_API_URL)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="cloud-api-url-input"
+                  type="url"
+                  value={apiUrl}
+                  onChange={(e) => setApiUrl(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="flex-1 text-xs leading-4 font-mono px-3 py-2 rounded-lg border border-neutral-300 focus:outline-none focus:ring-2 focus:ring-[#181818] bg-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveCloudUrl}
+                  className="px-3.5 py-2 bg-[#181818] hover:bg-[#272727] text-white rounded-lg text-xs leading-4 font-semibold shrink-0"
+                >
+                  Save
+                </button>
+              </div>
+              <div className="flex items-center justify-between mt-2">
+                <button
+                  type="button"
+                  onClick={handleClearCloudUrl}
+                  className="text-xs leading-4 text-neutral-500 underline hover:text-[#181818]"
+                >
+                  Clear URL (Local Mode)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={isTesting}
+                  className="text-xs leading-4 font-semibold text-emerald-700 hover:text-emerald-800 underline disabled:opacity-50"
+                >
+                  {isTesting ? 'Testing...' : 'Test Connection'}
+                </button>
+              </div>
+
+              {testResult && (
+                <div
+                  role="status"
+                  className={`mt-2.5 p-2.5 rounded-lg text-xs leading-4 font-medium flex items-start gap-2 ${
+                    testResult.success
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                      : 'bg-rose-50 text-rose-800 border border-rose-200'
+                  }`}
+                >
+                  {testResult.success ? (
+                    <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  )}
+                  <span>{testResult.message}</span>
+                </div>
+              )}
+            </div>
+
+            {/* 6-Step Google Sheets Setup Instructions & Copyable Script */}
+            <div className="bg-white p-3.5 rounded-xl border border-neutral-200 text-xs leading-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <h4 className="font-semibold text-[#181818]">
+                  How to Connect Your Google Sheet (Free, No Limits)
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => setShowCodeSnippet((prev) => !prev)}
+                  className="text-xs leading-4 text-emerald-700 hover:text-emerald-900 underline font-semibold"
+                >
+                  {showCodeSnippet ? 'Hide Script Code' : 'View & Copy Apps Script Code'}
+                </button>
+              </div>
+              <ol className="list-decimal list-inside space-y-1 text-neutral-600 text-xs leading-5">
+                <li>Create a new spreadsheet in Google Sheets.</li>
+                <li>
+                  Go to <strong className="text-[#181818]">Extensions &gt; Apps Script</strong>.
+                </li>
+                <li>Copy and paste the Apps Script code below into the editor.</li>
+                <li>
+                  Click <strong className="text-[#181818]">Deploy &gt; New deployment</strong> and choose type{' '}
+                  <strong className="text-[#181818]">Web app</strong>.
+                </li>
+                <li>
+                  Set <em>Execute as:</em> <strong className="text-[#181818]">Me</strong> and{' '}
+                  <em>Who has access:</em> <strong className="text-[#181818]">Anyone</strong>.
+                </li>
+                <li>
+                  Copy the Web App URL ending in <code className="font-mono font-semibold text-[#181818]">/exec</code> and paste it above.
+                </li>
+              </ol>
+
+              {showCodeSnippet && (
+                <div className="mt-3">
+                  <div className="flex items-center justify-between bg-[#181818] text-white px-3 py-2 rounded-t-lg">
+                    <span className="font-mono text-xs leading-4">
+                      GoogleAppsScript_FourGiftsPOS.gs
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyAppsScript}
+                      className="inline-flex items-center gap-1.5 text-xs leading-4 text-emerald-300 hover:text-white font-semibold"
+                    >
+                      {copiedCode ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedCode ? 'Copied to Clipboard!' : 'Copy Code'}</span>
+                    </button>
+                  </div>
+                  <pre className="p-3 bg-neutral-900 text-neutral-200 text-[11px] leading-4 font-mono rounded-b-lg overflow-x-auto max-h-52">
+                    {SAMPLE_GOOGLE_APPS_SCRIPT_CODE}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
 
@@ -284,11 +492,11 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
                   </h3>
                 </div>
                 <p className="text-xs leading-4 font-medium text-neutral-600 mt-1">
-                  New devices require store password{' '}
+                  Staff devices use store password{' '}
                   <code className="font-mono font-semibold text-[#181818]">
                     /Calibara0911
                   </code>{' '}
-                  + Owner Confirmation before opening the POS.
+                  + Owner Confirmation, or unlock directly with your Owner Password.
                 </p>
               </div>
               {onLockCurrentDevice && (
@@ -471,23 +679,6 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
               />
             </div>
 
-            <div>
-              <label
-                htmlFor="gas-webhook-input"
-                className="block text-xs leading-4 font-medium text-neutral-700 mb-1"
-              >
-                Optional Google Apps Script Web App URL (Secondary Google Sheet L2 Mirror)
-              </label>
-              <input
-                id="gas-webhook-input"
-                type="url"
-                placeholder="https://script.google.com/macros/s/.../exec (optional · Firebase Cloud is already active by default)"
-                value={gasWebhookUrl}
-                onChange={(e) => setGasWebhookUrl(e.target.value)}
-                className="w-full px-3 py-2 text-xs leading-4 font-medium border border-neutral-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#181818]"
-              />
-            </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
               <div>
                 <span className="block text-xs leading-4 font-medium text-neutral-700 mb-1">
@@ -610,7 +801,7 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
                     onClick={() => {
                       onResetSampleData();
                       setConfirmReset(false);
-                      setStatusMessage('Reset to initial 6 sample products.');
+                      setStatusMessage('Reset store sales & restored default product catalog.');
                     }}
                     className="px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-xs leading-4 font-semibold rounded-xl whitespace-nowrap"
                   >

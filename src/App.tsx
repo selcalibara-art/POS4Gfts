@@ -53,18 +53,9 @@ import {
   PendingDeviceApprovalBanner,
 } from './components/DeviceSecurityGate';
 import {
-  auth,
-  googleProvider,
-  signInWithPopup,
-  signOut,
-  onAuthStateChanged,
-  type User,
-} from './firebase';
-import {
-  SHARED_STORE_OWNER_ID,
   CLOUD_STORAGE_KEYS,
   DEVICE_STORAGE_KEYS,
-  V10_CLOUD_BASELINE_UPLOADED_MS,
+  CloudSyncState,
   FullStoreState,
   PosDeviceRecord,
   TargetedCloudDelta,
@@ -72,16 +63,14 @@ import {
   createCanonicalStateSignature,
   hasImportedCatalogBaseline,
   isUntouchedDefaultSimulation,
-  fetchCloudPulseTimestampMs,
-  fetchIncrementalStoreDeltaFromCloud,
+  isCloudConfigured,
+  getLastSyncTime,
   syncTargetedCloudDelta,
   syncFullStoreStateToCloud,
   fetchStoreStateFromCloud,
-  subscribeToCloudPulse,
   fetchAllDevicesFromCloud,
   upsertDeviceRecordToCloud,
   deleteDeviceFromCloud,
-  subscribeToDevicesInCloud,
 } from './services/cloudSync';
 
 type NavTab = 'CART' | 'PRODUCTS' | 'UTANG' | 'REPORTS';
@@ -377,14 +366,23 @@ export default function App() {
     )
   );
 
-  // Cloud Auto-Save Status
-  const [cloudUser, setCloudUser] = useState<User | null>(null);
-  const [cloudSyncState, setCloudSyncState] = useState<
-    'LOCAL_ONLY' | 'SYNCING' | 'CLOUD_SAVED' | 'ERROR'
-  >('SYNCING');
-  const [lastSavedTime, setLastSavedTime] = useState<string>(() =>
-    formatCurrentTimeShort()
+  // Google Sheets / Apps Script Cloud Auto-Save Status
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>(() =>
+    isCloudConfigured() ? 'SYNCING' : 'UNCONFIGURED'
   );
+  const [lastSavedTime, setLastSavedTime] = useState<string | null>(() => {
+    const stored = getLastSyncTime();
+    if (!stored) return null;
+    try {
+      return new Date(stored).toLocaleTimeString('en-PH', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    } catch {
+      return formatCurrentTimeShort();
+    }
+  });
 
   // Device Security Gate State (Password /Calibara0911 + Live Owner Confirmation)
   const localDevice = useMemo(() => getOrCreateLocalDeviceIdentity(), []);
@@ -466,14 +464,6 @@ export default function App() {
     }, 3500);
   }, []);
 
-  // Track optional Firebase Auth user
-  useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (user) => {
-      setCloudUser(user);
-    });
-    return () => unsubAuth();
-  }, []);
-
   // Reconcile incoming cloud device list against this device's identity
   const lastDevicesSigRef = useRef<string>('');
   const applyCloudDevicesList = useCallback(
@@ -519,31 +509,35 @@ export default function App() {
 
   const [deviceSyncWarning, setDeviceSyncWarning] = useState<string | null>(null);
 
-  // Subscribe to real-time device authorization list (`pos_devices`)
-  // Uses onSnapshot live push only (no redundant setInterval polling) to preserve daily Firestore read quota.
+  // Poll Google Apps Script device list while waiting for Owner Confirmation (every 5s)
   useEffect(() => {
-    const unsubDevices = subscribeToDevicesInCloud(
-      SHARED_STORE_OWNER_ID,
-      (devices) => {
-        setDeviceSyncWarning(null);
-        applyCloudDevicesList(devices);
+    if (deviceAccessState !== 'PENDING_CONFIRMATION') return;
+    if (!isCloudConfigured()) return;
+
+    let cancelled = false;
+    const pollDevices = async () => {
+      try {
+        const list = await fetchAllDevicesFromCloud();
+        if (!cancelled) {
+          setDeviceSyncWarning(null);
+          applyCloudDevicesList(list);
+        }
+      } catch {
+        // Keep waiting quietly; user can also tap Check Status or unlock with Jumong23
       }
-    );
+    };
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pollDevices();
+      }
+    }, 5000);
 
     return () => {
-      unsubDevices();
+      cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [applyCloudDevicesList]);
-
-  const isQuotaExceededError = (err: unknown): boolean => {
-    const msg =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'string'
-        ? err
-        : JSON.stringify(err || '');
-    return /resource-exhausted|quota/i.test(msg);
-  };
+  }, [deviceAccessState, applyCloudDevicesList]);
 
   // Step 1 Handler: User entered valid password (/Calibara0911) on new device
   const handleSubmitPasswordRequest = async (deviceName: string) => {
@@ -556,9 +550,22 @@ export default function App() {
         // ignore
       }
 
-      const existingDevices = await fetchAllDevicesFromCloud(
-        SHARED_STORE_OWNER_ID
-      );
+      if (!isCloudConfigured()) {
+        // No Google Apps Script URL configured on this browser yet:
+        // approve as Primary Owner setup on first use so the user can configure Cloud URL in Settings
+        try {
+          localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
+        } catch {
+          // ignore
+        }
+        setDeviceAccessState('APPROVED');
+        showQuickNotice(
+          `Unlocked "${deviceName}" in Local Mode. Open Settings to connect your Google Sheet Cloud Sync.`
+        );
+        return;
+      }
+
+      const existingDevices = await fetchAllDevicesFromCloud();
       setRegisteredDevices(existingDevices);
 
       const approvedDevices = existingDevices.filter(
@@ -568,13 +575,12 @@ export default function App() {
         (d) => d.id === localDevice.deviceId
       );
 
-      // If no approved device exists in the store yet (Primary Owner's first device)
-      // OR if this device was already approved previously, approve immediately:
+      // If no approved device exists in the store yet OR this device was already approved previously:
       if (
         approvedDevices.length === 0 ||
         existingMine?.status === 'APPROVED'
       ) {
-        await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+        await upsertDeviceRecordToCloud({
           id: localDevice.deviceId,
           deviceName,
           userAgent: localDevice.userAgent,
@@ -593,7 +599,7 @@ export default function App() {
         );
       } else {
         // 1+ approved devices already exist: require live Owner Confirmation (Step 2)
-        await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+        await upsertDeviceRecordToCloud({
           id: localDevice.deviceId,
           deviceName,
           userAgent: localDevice.userAgent,
@@ -603,16 +609,10 @@ export default function App() {
         });
         setDeviceAccessState('PENDING_CONFIRMATION');
       }
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        setDeviceSyncWarning(
-          'Cloud daily read quota is temporarily reached, so the approval alert cannot reach your laptop until midnight Pacific. Tap "Confirm Here" below with your store password to unlock this device now.'
-        );
-      } else {
-        setDeviceSyncWarning(
-          'Could not reach Cloud right now to send the alert to your laptop. If you are the Store Owner, tap "Confirm Here" below to unlock this device directly.'
-        );
-      }
+    } catch {
+      setDeviceSyncWarning(
+        'Could not reach your Google Sheet Cloud URL right now. If you are the Store Owner, enter your Owner Password below to unlock immediately.'
+      );
       setDeviceAccessState('PENDING_CONFIRMATION');
     } finally {
       setIsDeviceSubmitting(false);
@@ -631,89 +631,51 @@ export default function App() {
     setDeviceAccessState('APPROVED');
     showQuickNotice(`Device "${deviceName}" unlocked by Store Owner!`);
 
-    // Best-effort background registration in Cloud (never blocks instant owner access)
-    void upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
-      id: localDevice.deviceId,
-      deviceName,
-      userAgent: localDevice.userAgent,
-      status: 'APPROVED',
-      requestedAt: new Date().toISOString(),
-      approvedBy: 'Store Owner Password',
-    }).catch(() => {
-      // Cloud registration will catch up once quota/network is available
-    });
-  };
-
-  const handleOwnerGoogleApproveSelf = async (deviceName: string) => {
-    setIsDeviceSubmitting(true);
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user) {
-        let syncedToCloud = true;
-        try {
-          await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
-            id: localDevice.deviceId,
-            deviceName,
-            userAgent: localDevice.userAgent,
-            status: 'APPROVED',
-            requestedAt: new Date().toISOString(),
-            approvedBy: cred.user.email || 'Store Owner Google Account',
-          });
-        } catch {
-          syncedToCloud = false;
-        }
-        try {
-          localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_NAME, deviceName);
-          localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
-        } catch {
-          // ignore
-        }
-        setDeviceSyncWarning(null);
-        setDeviceAccessState('APPROVED');
-        showQuickNotice(
-          syncedToCloud
-            ? `Confirmed with ${cred.user.email}!`
-            : `Confirmed with ${cred.user.email} (unlocked locally while Cloud quota resets).`
-        );
-      }
-    } catch {
-      // ignore popup close
-    } finally {
-      setIsDeviceSubmitting(false);
+    if (isCloudConfigured()) {
+      void upsertDeviceRecordToCloud({
+        id: localDevice.deviceId,
+        deviceName,
+        userAgent: localDevice.userAgent,
+        status: 'APPROVED',
+        requestedAt: new Date().toISOString(),
+        approvedBy: 'Store Owner Password',
+      }).catch(() => {
+        // Ignore background network failure
+      });
     }
   };
 
   const handleApproveDeviceFromOwner = async (target: PosDeviceRecord) => {
-    await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+    await upsertDeviceRecordToCloud({
       id: target.id,
       deviceName: target.deviceName,
       userAgent: target.userAgent,
       status: 'APPROVED',
       requestedAt: target.requestedAt,
-      approvedBy: localDevice.deviceName || cloudUser?.email || 'Store Owner',
+      approvedBy: localDevice.deviceName || 'Store Owner',
     });
-    const updated = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
+    const updated = await fetchAllDevicesFromCloud();
     setRegisteredDevices(updated);
     showQuickNotice(`Confirmed & unlocked "${target.deviceName}"!`);
   };
 
   const handleRejectDeviceFromOwner = async (target: PosDeviceRecord) => {
-    await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+    await upsertDeviceRecordToCloud({
       id: target.id,
       deviceName: target.deviceName,
       userAgent: target.userAgent,
       status: 'REJECTED',
       requestedAt: target.requestedAt,
-      approvedBy: localDevice.deviceName || cloudUser?.email || 'Store Owner',
+      approvedBy: localDevice.deviceName || 'Store Owner',
     });
-    const updated = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
+    const updated = await fetchAllDevicesFromCloud();
     setRegisteredDevices(updated);
     showQuickNotice(`Blocked access for "${target.deviceName}".`);
   };
 
   const handleRemoveDeviceFromOwner = async (targetDeviceId: string) => {
-    await deleteDeviceFromCloud(SHARED_STORE_OWNER_ID, targetDeviceId);
-    const updated = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
+    await deleteDeviceFromCloud(targetDeviceId);
+    const updated = await fetchAllDevicesFromCloud();
     setRegisteredDevices(updated);
     showQuickNotice('Removed device record.');
   };
@@ -728,9 +690,8 @@ export default function App() {
   };
 
   /**
-   * 2a. Fast Targeted Write Pipeline: Optimistic UI (0ms L1 Commit) + Single-Doc Cloud Delta Push
-   * Used by routine POS actions (edit/add/restock/delete product, sale, void, utang, shift, adjustment, settings)
-   * so saving takes ~150ms without reading 17,000+ products from Firestore.
+   * 2a. Fast Targeted Write Pipeline: Optimistic UI (0ms L1 Commit) + Google Apps Script Delta Push
+   * Writes ONLY the changed item(s) to Google Sheets without sending all 17,016 products.
    */
   const saveDeltaToCloud = useCallback(
     async (
@@ -780,17 +741,22 @@ export default function App() {
         // ignore
       }
 
+      if (!isCloudConfigured()) {
+        setCloudSyncState('UNCONFIGURED');
+        return;
+      }
+
       isPushingRef.current = true;
       setCloudSyncState('SYNCING');
       try {
-        await syncTargetedCloudDelta(SHARED_STORE_OWNER_ID, {
+        await syncTargetedCloudDelta({
           ...delta,
           settings: nextState.settings,
         });
         setCloudSyncState('CLOUD_SAVED');
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
-        setCloudSyncState('ERROR');
+        setCloudSyncState('OFFLINE');
       } finally {
         isPushingRef.current = false;
       }
@@ -799,7 +765,8 @@ export default function App() {
   );
 
   /**
-   * 2b. Full Store Write Pipeline (Bulk CSV Import, Backup Restore, Manual Push, Initial Migration)
+   * 2b. Full Store Write Pipeline (Bulk CSV Import, Backup Restore, Manual Sync Now)
+   * Sends compact catalog delta (only overrides & deletions) + all operational tables.
    */
   const saveAllToCloud = useCallback(
     async (nextPartial: Partial<FullStoreState>) => {
@@ -831,26 +798,19 @@ export default function App() {
         // ignore
       }
 
-      // Immediate L2 Cloud Push
+      if (!isCloudConfigured()) {
+        setCloudSyncState('UNCONFIGURED');
+        return;
+      }
+
       isPushingRef.current = true;
       setCloudSyncState('SYNCING');
       try {
-        await syncFullStoreStateToCloud(SHARED_STORE_OWNER_ID, nextState, true);
-        const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
-        if (pulseMs !== null) {
-          try {
-            localStorage.setItem(
-              CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-              String(pulseMs)
-            );
-          } catch {
-            // ignore
-          }
-        }
+        await syncFullStoreStateToCloud(nextState);
         setCloudSyncState('CLOUD_SAVED');
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
-        setCloudSyncState('ERROR');
+        setCloudSyncState('OFFLINE');
       } finally {
         isPushingRef.current = false;
       }
@@ -860,14 +820,15 @@ export default function App() {
 
   /**
    * 3. Read & Reconciliation Pipeline (syncWithCloud)
-   * Implements:
-   * - 1-Doc Pulse Check (reads only pos_settings/{uid}.updatedAt so idle polls never query collections)
-   * - Fast Incremental Delta Sync (downloads only small operational docs + changed products since watermark,
-   *   eliminating the 17,016-doc full-catalog download freeze on boot & cross-device updates!)
-   * - Full Pull fallback ONLY when manually triggered ("Pull from Cloud"), >400 products changed remotely, or cloud needs V10 migration.
+   * Pulls operational data + compact catalog delta + devices from Google Apps Script Web App.
+   * Implements Empty-Overwrite Guard, Unpushed Local Customization Guard, and Deep-Equality Diffing.
    */
   const syncWithCloud = useCallback(
-    async (silent = true, forceFullPull = false) => {
+    async (silent = true) => {
+      if (!isCloudConfigured()) {
+        setCloudSyncState('UNCONFIGURED');
+        return;
+      }
       if (isPushingRef.current || isSyncingRef.current) return;
       isSyncingRef.current = true;
       if (!silent) {
@@ -876,243 +837,17 @@ export default function App() {
 
       try {
         const currentLocal = latestStoreRef.current;
-
-        let lastPulseMs = 0;
-        let lastProductsSyncMs = 0;
-        let cloudV10Done = false;
-        try {
-          lastPulseMs = Number(
-            localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS) || '0'
-          );
-          lastProductsSyncMs = Number(
-            localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS) || '0'
-          );
-          cloudV10Done =
-            localStorage.getItem(
-              `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`
-            ) === 'done';
-        } catch {
-          lastPulseMs = 0;
-          lastProductsSyncMs = 0;
-          cloudV10Done = false;
-        }
-
-        // Fast 1-Document Pulse Gate: skip all collection queries if nothing changed in Cloud
-        if (!forceFullPull && lastPulseMs > 0 && lastProductsSyncMs > 0 && cloudV10Done) {
-          const remotePulseMs = await fetchCloudPulseTimestampMs(
-            SHARED_STORE_OWNER_ID
-          );
-          if (remotePulseMs !== null && remotePulseMs === lastPulseMs) {
-            setCloudSyncState((prev) => (prev === 'CLOUD_SAVED' ? prev : 'CLOUD_SAVED'));
-            return;
-          }
-        }
-
-        // Fast Incremental Delta Sync (never downloads all 17,016 products on boot or remote pulse!)
-        if (!forceFullPull && !needsPart14To18Upgrade(currentLocal.products)) {
-          const isFirstIncrementalSync = lastProductsSyncMs <= 0;
-          const sinceMs = isFirstIncrementalSync
-            ? V10_CLOUD_BASELINE_UPLOADED_MS
-            : Math.max(0, lastProductsSyncMs - 2000);
-
-          const delta = await fetchIncrementalStoreDeltaFromCloud(
-            SHARED_STORE_OWNER_ID,
-            sinceMs,
-            isFirstIncrementalSync
-          );
-          if (isPushingRef.current) return;
-
-          // If cloud is empty or clearly missing the V10 catalog, fall through to full reconciliation/migration
-          const needsFullReconciliation =
-            delta.isEmpty ||
-            delta.remoteProductCount < 1000 ||
-            delta.overflowedDeltaLimit;
-
-          if (!needsFullReconciliation) {
-            let anyStateChanged = false;
-            let nextProducts = currentLocal.products;
-
-            if (delta.changedProducts.length > 0) {
-              const idxById = new Map<string, number>();
-              for (let i = 0; i < currentLocal.products.length; i++) {
-                idxById.set(currentLocal.products[i].id, i);
-              }
-              let clonedProducts: Product[] | null = null;
-              const addedProducts: Product[] = [];
-              const addedIdxById = new Map<string, number>();
-              for (const remoteProd of delta.changedProducts) {
-                const existingIdx = idxById.get(remoteProd.id);
-                if (existingIdx !== undefined) {
-                  const prevProd = (clonedProducts || currentLocal.products)[existingIdx];
-                  const mergedNote = remoteProd.note || prevProd.note || '';
-                  if (
-                    prevProd.barcode !== remoteProd.barcode ||
-                    prevProd.name !== remoteProd.name ||
-                    prevProd.category !== remoteProd.category ||
-                    Number(prevProd.capitalPrice) !== Number(remoteProd.capitalPrice) ||
-                    Number(prevProd.sellingPrice) !== Number(remoteProd.sellingPrice) ||
-                    Number(prevProd.stock) !== Number(remoteProd.stock) ||
-                    prevProd.note !== mergedNote
-                  ) {
-                    if (!clonedProducts) clonedProducts = [...currentLocal.products];
-                    clonedProducts[existingIdx] = { ...remoteProd, note: mergedNote };
-                  }
-                } else {
-                  const prevAddedIdx = addedIdxById.get(remoteProd.id);
-                  if (prevAddedIdx !== undefined) {
-                    addedProducts[prevAddedIdx] = remoteProd;
-                  } else {
-                    addedIdxById.set(remoteProd.id, addedProducts.length);
-                    addedProducts.push(remoteProd);
-                  }
-                }
-              }
-              if (clonedProducts || addedProducts.length > 0) {
-                const baseList = clonedProducts || currentLocal.products;
-                nextProducts =
-                  addedProducts.length > 0
-                    ? [...addedProducts.reverse(), ...baseList]
-                    : baseList;
-                anyStateChanged = true;
-              }
-            }
-
-            const settingsChanged =
-              JSON.stringify(currentLocal.settings) !== JSON.stringify(delta.settings);
-            const salesChanged =
-              JSON.stringify(currentLocal.sales) !== JSON.stringify(delta.sales);
-            const utangChanged =
-              JSON.stringify(currentLocal.utangPayments) !==
-              JSON.stringify(delta.utangPayments);
-            const shiftsChanged =
-              JSON.stringify(currentLocal.shifts) !== JSON.stringify(delta.shifts);
-            const adjustmentsChanged =
-              JSON.stringify(currentLocal.adjustments) !==
-              JSON.stringify(delta.adjustments);
-            const parkedChanged =
-              JSON.stringify(currentLocal.parkedCarts) !==
-              JSON.stringify(delta.parkedCarts);
-
-            if (
-              anyStateChanged ||
-              settingsChanged ||
-              salesChanged ||
-              utangChanged ||
-              shiftsChanged ||
-              adjustmentsChanged ||
-              parkedChanged
-            ) {
-              const updatedStore: FullStoreState = {
-                settings: settingsChanged ? delta.settings : currentLocal.settings,
-                products: nextProducts,
-                sales: salesChanged ? delta.sales : currentLocal.sales,
-                utangPayments: utangChanged
-                  ? delta.utangPayments
-                  : currentLocal.utangPayments,
-                shifts: shiftsChanged ? delta.shifts : currentLocal.shifts,
-                adjustments: adjustmentsChanged
-                  ? delta.adjustments
-                  : currentLocal.adjustments,
-                parkedCarts: parkedChanged
-                  ? delta.parkedCarts
-                  : currentLocal.parkedCarts,
-              };
-              latestStoreRef.current = updatedStore;
-
-              if (settingsChanged) {
-                setSettings(updatedStore.settings);
-                saveToStorage(STORAGE_KEYS.SETTINGS, updatedStore.settings);
-              }
-              if (anyStateChanged) {
-                lastSavedProductsRef.current = updatedStore.products;
-                setProducts(updatedStore.products);
-                scheduleProductsPersist(updatedStore.products);
-              }
-              if (salesChanged) {
-                setSales(updatedStore.sales);
-                saveToStorage(STORAGE_KEYS.SALES, updatedStore.sales);
-              }
-              if (utangChanged) {
-                setUtangPayments(updatedStore.utangPayments);
-                saveToStorage(STORAGE_KEYS.UTANG_PAYMENTS, updatedStore.utangPayments);
-              }
-              if (shiftsChanged) {
-                setShifts(updatedStore.shifts);
-                saveToStorage(STORAGE_KEYS.SHIFTS, updatedStore.shifts);
-              }
-              if (adjustmentsChanged) {
-                setAdjustments(updatedStore.adjustments);
-                saveToStorage(STORAGE_KEYS.ADJUSTMENTS, updatedStore.adjustments);
-              }
-              if (parkedChanged) {
-                setParkedCarts(updatedStore.parkedCarts);
-                saveToStorage(STORAGE_KEYS.PARKED_CARTS, updatedStore.parkedCarts);
-              }
-
-              if (!isFirstIncrementalSync) {
-                showQuickNotice('Cloud updated automatically');
-              }
-            }
-
-            const nextProductWatermark = Math.max(
-              delta.maxProductUpdatedAtMs,
-              delta.settingsUpdatedAtMs || V10_CLOUD_BASELINE_UPLOADED_MS
-            );
-            try {
-              localStorage.setItem(
-                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
-                'done'
-              );
-              localStorage.setItem(
-                CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
-                String(nextProductWatermark)
-              );
-              if (delta.settingsUpdatedAtMs !== null) {
-                localStorage.setItem(
-                  CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-                  String(delta.settingsUpdatedAtMs)
-                );
-              }
-              localStorage.setItem(
-                CLOUD_STORAGE_KEYS.LAST_SYNC,
-                new Date().toISOString()
-              );
-            } catch {
-              // ignore
-            }
-
-            setCloudSyncState('CLOUD_SAVED');
-            setLastSavedTime(formatCurrentTimeShort());
-            return;
-          }
-        }
-
-        const remote = await fetchStoreStateFromCloud(SHARED_STORE_OWNER_ID);
+        const remote = await fetchStoreStateFromCloud();
         if (isPushingRef.current) return;
 
-        // Guard 1: Empty-Overwrite Guard
-        if (
-          remote.isEmpty ||
-          (remote.state.products.length === 0 &&
-            remote.state.sales.length === 0 &&
-            (currentLocal.products.length > 0 || currentLocal.sales.length > 0))
-        ) {
-          await syncFullStoreStateToCloud(
-            SHARED_STORE_OWNER_ID,
-            currentLocal,
-            true
-          );
-          const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
-          if (pulseMs !== null) {
-            try {
-              localStorage.setItem(
-                CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-                String(pulseMs)
-              );
-            } catch {
-              // ignore
-            }
-          }
+        // Reconcile registered devices list (for Owner Confirmation Banner & Settings)
+        if (remote.devices.length > 0) {
+          applyCloudDevicesList(remote.devices);
+        }
+
+        // Guard 1: Empty-Overwrite Guard (brand new Google Sheet receives this device's data)
+        if (remote.isEmpty) {
+          await syncFullStoreStateToCloud(currentLocal);
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
@@ -1120,206 +855,85 @@ export default function App() {
 
         // Guard 2: Unpushed Local Customization Guard
         const localIsCustomized = !isUntouchedDefaultSimulation(currentLocal);
-        const remoteIsUntouchedDefault = isUntouchedDefaultSimulation(
-          remote.state
-        );
+        const remoteIsUntouchedDefault = isUntouchedDefaultSimulation(remote.state);
         if (localIsCustomized && remoteIsUntouchedDefault) {
-          await syncFullStoreStateToCloud(
-            SHARED_STORE_OWNER_ID,
-            currentLocal,
-            true
-          );
-          const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
-          if (pulseMs !== null) {
-            try {
-              localStorage.setItem(
-                CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-                String(pulseMs)
-              );
-            } catch {
-              // ignore
-            }
-          }
+          await syncFullStoreStateToCloud(currentLocal);
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
         }
 
-        // Guard 3: Complete Past POS & Cigarettes Catalog Migration into Cloud Store
-        // Only runs syncFullStoreStateToCloud if Firestore ACTUALLY still needs Parts 14–18!
-        if (needsPart14To18Upgrade(remote.state.products)) {
-          const upgradedProducts = mergeCatalogKeepNewBatch(
-            remote.state.products,
-            INITIAL_PRODUCTS,
-            PAST_POS_PART14_TO_18_PRODUCTS
-          );
-          const upgradedRemote: FullStoreState = {
-            ...remote.state,
-            products: upgradedProducts,
-          };
-          latestStoreRef.current = upgradedRemote;
-          lastSavedProductsRef.current = upgradedRemote.products;
-          setSettings(upgradedRemote.settings);
-          setProducts(upgradedRemote.products);
-          setSales(upgradedRemote.sales);
-          setUtangPayments(upgradedRemote.utangPayments);
-          setShifts(upgradedRemote.shifts);
-          setAdjustments(upgradedRemote.adjustments);
-          setParkedCarts(upgradedRemote.parkedCarts);
-          commitL1CacheSynchronously(upgradedRemote);
-
-          isPushingRef.current = true;
-          try {
-            await syncFullStoreStateToCloud(
-              SHARED_STORE_OWNER_ID,
-              upgradedRemote,
-              true
-            );
-            const pulseMs = await fetchCloudPulseTimestampMs(
-              SHARED_STORE_OWNER_ID
-            );
-            try {
-              localStorage.setItem(
-                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
-                'done'
-              );
-              if (pulseMs !== null) {
-                localStorage.setItem(
-                  CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-                  String(pulseMs)
-                );
-                localStorage.setItem(
-                  CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
-                  String(pulseMs)
-                );
-              }
-            } catch {
-              // ignore
-            }
-          } finally {
-            isPushingRef.current = false;
-          }
-          setCloudSyncState('CLOUD_SAVED');
-          setLastSavedTime(formatCurrentTimeShort());
-          showQuickNotice(
-            `Imported Past POS Parts 14–18 inventory (${upgradedProducts.length.toLocaleString('en-US')} items, duplicates updated) to Cloud`
-          );
-          return;
-        }
-
-        // Cloud already has V10 — record flags immediately so future loads skip full pulls
-        try {
-          localStorage.setItem(
-            `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
-            'done'
-          );
-          if (remote.settingsUpdatedAtMs !== null) {
-            localStorage.setItem(
-              CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-              String(remote.settingsUpdatedAtMs)
-            );
-            localStorage.setItem(
-              CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
-              String(remote.settingsUpdatedAtMs)
-            );
-          }
-        } catch {
-          // ignore
-        }
-
-        // Deep-Equality Diffing (JSON.stringify canonical comparison)
+        // Deep-Equality Diffing so background polls never trigger unnecessary re-renders
         const localSig = createCanonicalStateSignature(currentLocal);
         const remoteSig = createCanonicalStateSignature(remote.state);
 
         if (localSig !== remoteSig) {
-          // Preserve local & catalog product notes (Stock No / alternate barcodes)
-          const catalogNoteById = new Map(
-            INITIAL_PRODUCTS.map((p) => [p.id, p.note || ''])
-          );
-          const localNoteById = new Map(
-            currentLocal.products.map((p) => [p.id, p.note || ''])
-          );
-          const mergedProducts = remote.state.products.map((rp) => ({
-            ...rp,
-            note:
-              rp.note ||
-              localNoteById.get(rp.id) ||
-              catalogNoteById.get(rp.id) ||
-              '',
-          }));
+          latestStoreRef.current = remote.state;
+          lastSavedProductsRef.current = remote.state.products;
+          setSettings(remote.state.settings);
+          setProducts(remote.state.products);
+          setSales(remote.state.sales);
+          setUtangPayments(remote.state.utangPayments);
+          setShifts(remote.state.shifts);
+          setAdjustments(remote.state.adjustments);
+          setParkedCarts(remote.state.parkedCarts);
+          commitL1CacheSynchronously(remote.state);
 
-          const normalizedRemote: FullStoreState = {
-            ...remote.state,
-            products: mergedProducts,
-          };
-
-          latestStoreRef.current = normalizedRemote;
-          lastSavedProductsRef.current = normalizedRemote.products;
-          setSettings(normalizedRemote.settings);
-          setProducts(normalizedRemote.products);
-          setSales(normalizedRemote.sales);
-          setUtangPayments(normalizedRemote.utangPayments);
-          setShifts(normalizedRemote.shifts);
-          setAdjustments(normalizedRemote.adjustments);
-          setParkedCarts(normalizedRemote.parkedCarts);
-          commitL1CacheSynchronously(normalizedRemote);
-
-          try {
-            localStorage.setItem(
-              CLOUD_STORAGE_KEYS.LAST_SYNC,
-              new Date().toISOString()
-            );
-          } catch {
-            // ignore
+          if (!silent) {
+            showQuickNotice('Synced latest records from Google Sheets Cloud!');
+          } else {
+            showQuickNotice('Cloud updated automatically');
           }
-
-          showQuickNotice('Cloud updated automatically');
         }
 
         setCloudSyncState('CLOUD_SAVED');
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
-        setCloudSyncState('ERROR');
+        setCloudSyncState('OFFLINE');
       } finally {
         isSyncingRef.current = false;
       }
     },
-    [showQuickNotice]
+    [applyCloudDevicesList, showQuickNotice]
   );
 
-  // Trigger 1 (Cold Boot Mount), Trigger 2 (Real-Time Pulse Listener),
-  // Trigger 3 (Throttled Window Focus & Visibility Change), Trigger 4 (Cross-Tab Storage Listener)
+  // Continuous background auto-sync (modeled on managing-apartment.github.io):
+  // 1. Initial load
+  // 2. Tab focus / visibility change (throttled to 15s)
+  // 3. Browser online event listener
+  // 4. Cross-tab localStorage listener (same device)
+  // 5. Background poll every 25 seconds when tab is visible & Google Apps Script URL is configured
   useEffect(() => {
     if (deviceAccessState !== 'APPROVED') return;
 
     let lastFocusSyncAt = Date.now();
 
-    // 1. Cold Boot Mount
-    void syncWithCloud(true);
-
-    // 2. Real-Time Cloud Pulse Listener (<1s cross-device notification without interval polling)
-    const unsubPulse = subscribeToCloudPulse(SHARED_STORE_OWNER_ID, () => {
-      lastFocusSyncAt = Date.now();
+    if (isCloudConfigured()) {
       void syncWithCloud(true);
-    });
+    } else {
+      setCloudSyncState('UNCONFIGURED');
+    }
 
-    // 3. Throttled Window Focus & Visibility Change Listener (at most once per 60s)
     const triggerThrottledSync = () => {
+      if (!isCloudConfigured()) return;
       const now = Date.now();
-      if (now - lastFocusSyncAt < 60000) return;
+      if (now - lastFocusSyncAt < 15000) return;
       lastFocusSyncAt = now;
       void syncWithCloud(true);
     };
+
     const handleFocus = () => triggerThrottledSync();
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         triggerThrottledSync();
       }
     };
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const handleOnline = () => {
+      if (isCloudConfigured()) {
+        void syncWithCloud(false);
+      }
+    };
 
-    // 4. Cross-Tab Storage Listener (instantaneous sync across tabs on the same PC/device)
     const handleStorageEvent = (e: StorageEvent) => {
       if (!e.key) return;
       if (e.key === STORAGE_KEYS.PRODUCTS && e.newValue) {
@@ -1366,13 +980,24 @@ export default function App() {
         }
       }
     };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
     window.addEventListener('storage', handleStorageEvent);
 
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && isCloudConfigured()) {
+        void syncWithCloud(true);
+      }
+    }, 25000);
+
     return () => {
-      unsubPulse();
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('storage', handleStorageEvent);
+      window.clearInterval(interval);
     };
   }, [deviceAccessState, syncWithCloud]);
 
@@ -1407,33 +1032,26 @@ export default function App() {
     saveToStorage(STORAGE_KEYS.SETTINGS, settings);
   }, [settings]);
 
-  const handleGoogleSignIn = async () => {
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user) {
-        showQuickNotice(`Connected Google account ${cred.user.email}.`);
+  const handleCloudUrlChanged = useCallback(
+    (newUrl: string) => {
+      if (isCloudConfigured(newUrl)) {
+        void syncWithCloud(false);
+      } else {
+        setCloudSyncState('UNCONFIGURED');
       }
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleGoogleSignOut = async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // ignore
-    }
-  };
+    },
+    [syncWithCloud]
+  );
 
   const handleManualCloudSync = async () => {
     await saveAllToCloud({});
-    showQuickNotice('All POS records pushed to Cloud Store!');
+    if (isCloudConfigured()) {
+      showQuickNotice('All POS records pushed to Google Sheets Cloud!');
+    }
   };
 
   const handleManualCloudPull = async () => {
-    await syncWithCloud(false, true);
-    showQuickNotice('Pulled latest records from Cloud Store!');
+    await syncWithCloud(false);
   };
 
   const customerSummaries = useMemo(
@@ -2023,23 +1641,16 @@ export default function App() {
         syncWarning={deviceSyncWarning}
         onSubmitPasswordRequest={handleSubmitPasswordRequest}
         onOwnerDirectApproveSelf={handleOwnerDirectApproveSelf}
-        onOwnerGoogleApproveSelf={handleOwnerGoogleApproveSelf}
         onRetryCheckStatus={async () => {
           setIsDeviceSubmitting(true);
           try {
-            const list = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
+            const list = await fetchAllDevicesFromCloud();
             setDeviceSyncWarning(null);
             applyCloudDevicesList(list);
-          } catch (err) {
-            if (isQuotaExceededError(err)) {
-              setDeviceSyncWarning(
-                'Cloud daily read quota is temporarily reached, so live approval alerts will resume at midnight Pacific. Use "Confirm Here" below with your store password to unlock this device now.'
-              );
-            } else {
-              setDeviceSyncWarning(
-                'Could not reach Cloud to check approval status. Use "Confirm Here" below if you are the Store Owner.'
-              );
-            }
+          } catch {
+            setDeviceSyncWarning(
+              'Could not reach your Google Sheet Cloud URL to check approval status. Enter your Owner Password below if you are the Store Owner.'
+            );
           } finally {
             setIsDeviceSubmitting(false);
           }
@@ -2299,11 +1910,9 @@ export default function App() {
             parkedCarts: [],
           });
         }}
-        cloudUserEmail={cloudUser?.email}
         cloudSyncState={cloudSyncState}
         lastSavedTime={lastSavedTime}
-        onSignInCloud={handleGoogleSignIn}
-        onSignOutCloud={handleGoogleSignOut}
+        onCloudUrlChanged={handleCloudUrlChanged}
         onSyncCloudNow={handleManualCloudSync}
         onPullCloudNow={handleManualCloudPull}
         currentDeviceId={localDevice.deviceId}

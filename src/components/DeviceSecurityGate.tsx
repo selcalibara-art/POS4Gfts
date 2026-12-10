@@ -28,7 +28,6 @@ interface DeviceSecurityGateProps {
   syncWarning?: string | null;
   onSubmitPasswordRequest: (deviceName: string) => Promise<void>;
   onOwnerDirectApproveSelf: (deviceName: string) => Promise<void>;
-  onOwnerGoogleApproveSelf: (deviceName: string) => Promise<void>;
   onRetryCheckStatus: () => Promise<void>;
   onResetToPasswordStep: () => void;
 }
@@ -43,7 +42,6 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
   syncWarning,
   onSubmitPasswordRequest,
   onOwnerDirectApproveSelf,
-  onOwnerGoogleApproveSelf,
   onRetryCheckStatus,
   onResetToPasswordStep,
 }) => {
@@ -340,17 +338,6 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                       </button>
                     </div>
                   </form>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onOwnerGoogleApproveSelf(deviceName.trim() || initialDeviceName)
-                    }
-                    disabled={isSubmitting}
-                    className="w-full py-2 px-3 bg-white hover:bg-neutral-100 text-[#181818] border border-neutral-300 text-xs leading-4 font-semibold rounded-lg"
-                  >
-                    Or Confirm with Owner Google Account
-                  </button>
                 </div>
               )}
             </div>

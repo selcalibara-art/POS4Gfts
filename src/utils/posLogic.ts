@@ -1881,3 +1881,101 @@ export function computeUtangVoidOrRemove(
     affectedPaymentsCount,
   };
 }
+
+export interface CatalogDelta {
+  productOverrides: Product[];
+  deletedProductIds: string[];
+}
+
+/**
+ * Computes a compact delta between the live store catalog and the bundled 17,016-item baseline.
+ * Only added, edited, or stock-adjusted items and explicitly deleted baseline IDs are included,
+ * keeping Google Apps Script / Google Sheets cloud payloads tiny and fast (<50 KB).
+ */
+export function computeCatalogDelta(
+  currentProducts: Product[],
+  baselineProducts: Product[] = INITIAL_PRODUCTS
+): CatalogDelta {
+  const baselineById = new Map<string, Product>();
+  for (let i = 0; i < baselineProducts.length; i++) {
+    baselineById.set(baselineProducts[i].id, baselineProducts[i]);
+  }
+
+  const currentIds = new Set<string>();
+  const productOverrides: Product[] = [];
+
+  for (let i = 0; i < currentProducts.length; i++) {
+    const p = currentProducts[i];
+    currentIds.add(p.id);
+    const base = baselineById.get(p.id);
+    if (
+      !base ||
+      base.barcode !== p.barcode ||
+      base.name !== p.name ||
+      base.category !== p.category ||
+      Number(base.capitalPrice) !== Number(p.capitalPrice) ||
+      Number(base.sellingPrice) !== Number(p.sellingPrice) ||
+      Number(base.stock) !== Number(p.stock) ||
+      String(base.note || '') !== String(p.note || '')
+    ) {
+      productOverrides.push(p);
+    }
+  }
+
+  const deletedProductIds: string[] = [];
+  for (let i = 0; i < baselineProducts.length; i++) {
+    const baseId = baselineProducts[i].id;
+    if (!currentIds.has(baseId)) {
+      deletedProductIds.push(baseId);
+    }
+  }
+
+  return { productOverrides, deletedProductIds };
+}
+
+/**
+ * Reconstructs the full store product list from the bundled baseline plus cloud overrides & deletions.
+ */
+export function applyCatalogDelta(
+  baselineProducts: Product[],
+  productOverrides: Product[] = [],
+  deletedProductIds: string[] = []
+): Product[] {
+  const deletedSet = new Set(deletedProductIds);
+  const overrideById = new Map<string, Product>();
+  for (let i = 0; i < productOverrides.length; i++) {
+    const ov = productOverrides[i];
+    if (ov && ov.id && !deletedSet.has(ov.id)) {
+      overrideById.set(ov.id, ov);
+    }
+  }
+
+  const matchedIds = new Set<string>();
+  const mergedBaseline: Product[] = [];
+  for (let i = 0; i < baselineProducts.length; i++) {
+    const base = baselineProducts[i];
+    if (deletedSet.has(base.id)) continue;
+    const ov = overrideById.get(base.id);
+    if (ov) {
+      matchedIds.add(base.id);
+      mergedBaseline.push({
+        ...base,
+        ...ov,
+        note: ov.note !== undefined ? ov.note : base.note,
+      });
+    } else {
+      mergedBaseline.push(base);
+    }
+  }
+
+  const customAdded: Product[] = [];
+  for (let i = 0; i < productOverrides.length; i++) {
+    const ov = productOverrides[i];
+    if (ov && ov.id && !deletedSet.has(ov.id) && !matchedIds.has(ov.id)) {
+      customAdded.push(ov);
+    }
+  }
+
+  return customAdded.length > 0 ? [...customAdded, ...mergedBaseline] : mergedBaseline;
+}
+

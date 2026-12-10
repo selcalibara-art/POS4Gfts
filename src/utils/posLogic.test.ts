@@ -931,3 +931,52 @@ test('computeUtangVoidOrRemove handles single sale void/remove, customer Utang c
   );
   assert.equal(afterRemovePay.find((c) => c.normalizedName === 'aling nena')?.currentBalance, 60);
 });
+
+test('computeCatalogDelta and applyCatalogDelta compactly serialize & reconstruct edits, additions, and deletions across 17,016 products', async () => {
+  const { computeCatalogDelta, applyCatalogDelta } = await import('./posLogic');
+
+  // Untouched baseline produces zero overrides & zero deletions
+  const emptyDelta = computeCatalogDelta(INITIAL_PRODUCTS, INITIAL_PRODUCTS);
+  assert.equal(emptyDelta.productOverrides.length, 0);
+  assert.equal(emptyDelta.deletedProductIds.length, 0);
+
+  // Edit 1 baseline item, add 1 custom item, and delete 1 baseline item
+  const editedTarget = INITIAL_PRODUCTS[0];
+  const deletedTarget = INITIAL_PRODUCTS[1];
+  const customItem: Product = {
+    id: 'custom-pos-999',
+    barcode: '999888777666',
+    name: 'Custom Store Ribbon Set',
+    category: 'Gift Items',
+    capitalPrice: 20,
+    sellingPrice: 35,
+    stock: 12,
+    note: 'Holiday batch',
+    updatedAt: '2026-12-09T12:00:00.000Z',
+  };
+
+  const mutatedProducts: Product[] = [
+    customItem,
+    { ...editedTarget, sellingPrice: 99.5, stock: 42 },
+    ...INITIAL_PRODUCTS.slice(2),
+  ];
+
+  const delta = computeCatalogDelta(mutatedProducts, INITIAL_PRODUCTS);
+  assert.equal(delta.productOverrides.length, 2);
+  assert.deepEqual(delta.deletedProductIds, [deletedTarget.id]);
+
+  // Reconstruct full catalog from baseline + compact delta
+  const restored = applyCatalogDelta(
+    INITIAL_PRODUCTS,
+    delta.productOverrides,
+    delta.deletedProductIds
+  );
+  assert.equal(restored.length, INITIAL_PRODUCTS.length); // +1 added, -1 deleted
+  assert.equal(restored[0].id, customItem.id);
+  assert.equal(restored[0].sellingPrice, 35);
+  assert.equal(restored.some((p) => p.id === deletedTarget.id), false);
+  const restoredEdited = restored.find((p) => p.id === editedTarget.id);
+  assert.equal(restoredEdited?.sellingPrice, 99.5);
+  assert.equal(restoredEdited?.stock, 42);
+});
+

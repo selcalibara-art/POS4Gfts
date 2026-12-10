@@ -1,33 +1,5 @@
 import {
-  collection,
-  doc,
-  getDoc,
-  getDocFromServer,
-  getDocs,
-  getDocsFromServer,
-  getCountFromServer,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  writeBatch,
-  onSnapshot,
-  query,
-  where,
-  orderBy,
-  limit,
-  Timestamp,
-  serverTimestamp,
-  type Unsubscribe,
-  type DocumentReference,
-} from 'firebase/firestore';
-import {
-  db,
-  OperationType,
-  handleFirestoreError,
-} from '../firebase';
-import {
   Product,
-  CartItem,
   SaleTransaction,
   UtangPaymentTransaction,
   DailyShiftRecord,
@@ -35,30 +7,28 @@ import {
   ParkedCart,
   StoreSettings,
 } from '../types/pos';
-import { INITIAL_PRODUCTS, detectReadableDeviceName } from '../utils/posLogic';
+import {
+  DEFAULT_STORE_SETTINGS,
+  INITIAL_PRODUCTS,
+  applyCatalogDelta,
+  computeCatalogDelta,
+  detectReadableDeviceName,
+} from '../utils/posLogic';
 
-export const SHARED_STORE_OWNER_ID = 'four_gifts_store_main';
+export type CloudSyncState =
+  | 'UNCONFIGURED'
+  | 'SYNCING'
+  | 'CLOUD_SAVED'
+  | 'OFFLINE'
+  | 'ERROR';
 
 export const CLOUD_STORAGE_KEYS = {
+  CLOUD_API_URL: 'fgs_pos_cloud_api_url_v1',
+  LEGACY_GAS_WEBHOOK_URL: 'fgs_pos_gas_webhook_url_v1',
   LAST_SYNC: 'fgs_pos_last_sync_v1',
-  LAST_CLOUD_PULSE_MS: 'fgs_pos_last_cloud_pulse_ms_v1',
-  LAST_PRODUCTS_SYNC_MS: 'fgs_pos_last_products_sync_ms_v1',
   LOCAL_CUSTOMIZED: 'fgs_pos_local_customized_v1',
-  GAS_WEBHOOK_URL: 'fgs_pos_gas_webhook_url_v1',
-  CATALOG_BASELINE_V2: 'fgs_pos_catalog_csv122_v2_done',
-  CATALOG_BASELINE_V3: 'fgs_pos_catalog_part1_1147_v3_done',
-  CATALOG_BASELINE_V4: 'fgs_pos_catalog_part2_2147_v4_done',
-  CATALOG_BASELINE_V5: 'fgs_pos_catalog_part3_4_4147_v5_done',
-  CATALOG_BASELINE_V6: 'fgs_pos_catalog_part5_6_6147_v6_done',
-  CATALOG_BASELINE_V7: 'fgs_pos_catalog_part7_8_8147_v7_done',
-  CATALOG_BASELINE_V8: 'fgs_pos_catalog_part9_10_10147_v8_done',
-  CATALOG_BASELINE_V9: 'fgs_pos_catalog_part11_13_13147_v9_done',
   CATALOG_BASELINE_V10: 'fgs_pos_catalog_part14_18_17016_v10_done',
 };
-
-// Server timestamp boundaries for the bundled 17,016-item V10 catalog already in Firestore
-export const V10_CLOUD_PRE_BASELINE_CUTOFF_MS = 1795227690000;
-export const V10_CLOUD_BASELINE_UPLOADED_MS = 1796877190000;
 
 export const DEVICE_STORAGE_KEYS = {
   DEVICE_ID: 'fgs_pos_device_id_v1',
@@ -76,6 +46,74 @@ export interface PosDeviceRecord {
   requestedAt: string;
   approvedBy: string;
   updatedAt: string;
+}
+
+export interface FullStoreState {
+  settings: StoreSettings;
+  products: Product[];
+  sales: SaleTransaction[];
+  utangPayments: UtangPaymentTransaction[];
+  shifts: DailyShiftRecord[];
+  adjustments: CashDrawerAdjustment[];
+  parkedCarts: ParkedCart[];
+}
+
+export interface TargetedCloudDelta {
+  settings: StoreSettings;
+  upsertProducts?: Product[];
+  deleteProductIds?: string[];
+  upsertSales?: SaleTransaction[];
+  deleteSaleIds?: string[];
+  upsertUtangPayments?: UtangPaymentTransaction[];
+  deleteUtangPaymentIds?: string[];
+  upsertShifts?: DailyShiftRecord[];
+  upsertAdjustments?: CashDrawerAdjustment[];
+  deleteAdjustmentIds?: string[];
+  upsertParkedCarts?: ParkedCart[];
+  deleteParkedCartIds?: string[];
+}
+
+export function sanitizeSafeId(raw: string, maxLen = 100): string {
+  const cleaned = String(raw || 'item')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : 'item';
+}
+
+function clampString(val: string | undefined | null, maxLen: number, fallback = ''): string {
+  const str = String(val ?? fallback).trim();
+  return str.slice(0, maxLen);
+}
+
+export function sanitizeLocaleDateString(raw: string | undefined | null, fallbackIso?: string): string {
+  if (!raw) return fallbackIso || new Date().toISOString();
+  const stripped = String(raw).replace(/\s*\([^)]*\)\s*$/, '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(stripped)) {
+    return stripped;
+  }
+  const parsed = new Date(stripped);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString();
+  }
+  return stripped || fallbackIso || new Date().toISOString();
+}
+
+function toLocalDayKey(date: Date): string {
+  const d = Number.isNaN(date.getTime()) ? new Date() : date;
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function normalizeDayKeyString(raw: string | undefined | null): string {
+  if (!raw) return toLocalDayKey(new Date());
+  const stripped = String(raw).replace(/\s*\([^)]*\)\s*$/, '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(stripped)) {
+    return stripped;
+  }
+  const parsed = new Date(stripped);
+  return toLocalDayKey(parsed);
 }
 
 export function getOrCreateLocalDeviceIdentity(): {
@@ -111,117 +149,68 @@ export function getOrCreateLocalDeviceIdentity(): {
   };
 }
 
-/**
- * Strips verbose parenthetical timezone suffixes (e.g.
- * "Sat Oct 17 2026 00:00:00 GMT+0800 (Standard na Oras sa Singapore)")
- * and normalizes date strings cleanly.
- */
-export function sanitizeLocaleDateString(raw: string | undefined | null, fallbackIso?: string): string {
-  if (!raw) return fallbackIso || new Date().toISOString();
-  const stripped = String(raw).replace(/\s*\([^)]*\)\s*$/, '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(stripped)) {
-    return stripped;
-  }
-  const parsed = new Date(stripped);
-  if (!Number.isNaN(parsed.getTime())) {
-    return parsed.toISOString();
-  }
-  return stripped || fallbackIso || new Date().toISOString();
-}
-
-export function normalizeDayKeyString(raw: string | undefined | null): string {
-  if (!raw) return toLocalDayKey(new Date());
-  const stripped = String(raw).replace(/\s*\([^)]*\)\s*$/, '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(stripped)) {
-    return stripped;
-  }
-  const parsed = new Date(stripped);
-  return toLocalDayKey(parsed);
-}
-
-function toLocalDayKey(date: Date): string {
-  const d = Number.isNaN(date.getTime()) ? new Date() : date;
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-// Sanitize ID strings to match ^[a-zA-Z0-9_\-]+$ and length 1..100
-export function sanitizeSafeId(raw: string, maxLen = 100): string {
-  const cleaned = String(raw || 'item')
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, maxLen);
-  return cleaned.length > 0 ? cleaned : 'item';
-}
-
-export function makeCloudDocId(uid: string, entityId: string): string {
-  const safeUid = sanitizeSafeId(uid, 48);
-  const safeEntity = sanitizeSafeId(entityId, 70);
-  return `${safeUid}_${safeEntity}`.slice(0, 128);
-}
-
-function clampString(val: string | undefined | null, maxLen: number, fallback = ''): string {
-  const str = String(val ?? fallback).trim();
-  return str.slice(0, maxLen);
-}
-
-function clampNumber(val: number, min: number, max: number): number {
-  if (!Number.isFinite(val)) return min;
-  return Math.min(max, Math.max(min, val));
-}
-
-async function fetchDocFresh(ref: ReturnType<typeof doc>) {
+export function getStoredApiUrl(): string {
+  if (typeof window === 'undefined') return '';
   try {
-    return await getDocFromServer(ref);
+    const primary = (localStorage.getItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL) || '').trim();
+    if (primary) return primary;
+    const legacy = (localStorage.getItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL) || '').trim();
+    if (legacy) {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL, legacy);
+      return legacy;
+    }
+    return '';
   } catch {
-    return await getDoc(ref);
+    return '';
   }
 }
 
-async function fetchDocsFresh(q: ReturnType<typeof query>) {
+export function setStoredApiUrl(url: string): void {
+  if (typeof window === 'undefined') return;
+  const cleaned = url.trim();
   try {
-    return await getDocsFromServer(q);
+    if (cleaned) {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL, cleaned);
+      localStorage.setItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL, cleaned);
+    } else {
+      localStorage.removeItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL);
+      localStorage.removeItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL);
+    }
   } catch {
-    return await getDocs(q);
+    // ignore storage errors
   }
 }
 
-export interface FullStoreState {
-  settings: StoreSettings;
-  products: Product[];
-  sales: SaleTransaction[];
-  utangPayments: UtangPaymentTransaction[];
-  shifts: DailyShiftRecord[];
-  adjustments: CashDrawerAdjustment[];
-  parkedCarts: ParkedCart[];
+export function isCloudConfigured(urlOverride?: string): boolean {
+  const url = (urlOverride !== undefined ? urlOverride : getStoredApiUrl()).trim();
+  return /^https:\/\/script\.google\.com\/macros\/s\/.+\/exec/i.test(url) || /^https?:\/\//i.test(url);
 }
 
-/**
- * Detects whether a store state is still the untouched default 6-product + 7-day sample simulation.
- * Used by the Empty-Overwrite & First-Boot Customization Guard so a device with real user changes
- * always pushes its data over default sample simulation data.
- */
+export function getLastSyncTime(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_SYNC);
+  } catch {
+    return null;
+  }
+}
+
+export function setLastSyncTime(timestamp: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(CLOUD_STORAGE_KEYS.LAST_SYNC, timestamp);
+  } catch {
+    // ignore
+  }
+}
+
 export function isUntouchedDefaultSimulation(state: FullStoreState): boolean {
   if (state.parkedCarts.length > 0) return false;
-
-  // Check if products match INITIAL_PRODUCTS (same barcodes and names/prices)
-  if (state.products.length !== INITIAL_PRODUCTS.length) return false;
-  const sortedLocal = [...state.products].sort((a, b) => a.id.localeCompare(b.id));
-  const sortedInit = [...INITIAL_PRODUCTS].sort((a, b) => a.id.localeCompare(b.id));
-  for (let i = 0; i < sortedInit.length; i++) {
-    if (
-      sortedLocal[i].barcode !== sortedInit[i].barcode ||
-      sortedLocal[i].name !== sortedInit[i].name ||
-      Number(sortedLocal[i].sellingPrice) !== Number(sortedInit[i].sellingPrice) ||
-      Number(sortedLocal[i].capitalPrice) !== Number(sortedInit[i].capitalPrice) ||
-      Number(sortedLocal[i].stock) !== Number(sortedInit[i].stock)
-    ) {
-      return false;
-    }
+  const delta = computeCatalogDelta(state.products, INITIAL_PRODUCTS);
+  if (delta.productOverrides.length > 0 || delta.deletedProductIds.length > 0) {
+    return false;
   }
 
-  // Check if any sale was created by the user (non-simulation ID) or if sales count differs from default 15
   if (state.sales.length !== 15) return false;
   if (state.sales.some((s) => !String(s.id).startsWith('sim-sale-'))) return false;
   const voidedIds = state.sales.filter((s) => s.voided).map((s) => s.id);
@@ -253,11 +242,8 @@ export function hasImportedCatalogBaseline(products: Product[]): boolean {
   );
 }
 
-/**
- * Creates a deterministic canonical JSON signature for Deep-Equality Diffing (JSON.stringify comparison)
- * so background polling only updates React state and shows the toast when a real data change occurred.
- */
 export function createCanonicalStateSignature(state: FullStoreState): string {
+  const delta = computeCatalogDelta(state.products, INITIAL_PRODUCTS);
   const canonical = {
     settings: {
       storeName: String(state.settings.storeName || '').trim(),
@@ -268,7 +254,7 @@ export function createCanonicalStateSignature(state: FullStoreState): string {
       paperSize: state.settings.paperSize === '80mm' ? '80mm' : '58mm',
       autoPrint: Boolean(state.settings.autoPrint),
     },
-    products: [...state.products]
+    productOverrides: [...delta.productOverrides]
       .map((p) => ({
         id: sanitizeSafeId(p.id, 100),
         barcode: String(p.barcode || '').trim(),
@@ -277,8 +263,10 @@ export function createCanonicalStateSignature(state: FullStoreState): string {
         capitalPrice: Number(p.capitalPrice || 0),
         sellingPrice: Number(p.sellingPrice || 0),
         stock: Number(p.stock || 0),
+        note: String(p.note || '').trim(),
       }))
       .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    deletedProductIds: [...delta.deletedProductIds].sort(),
     sales: [...state.sales]
       .map((s) => ({
         id: sanitizeSafeId(s.id, 100),
@@ -336,1099 +324,226 @@ export function createCanonicalStateSignature(state: FullStoreState): string {
   return JSON.stringify(canonical);
 }
 
-export async function saveSettingsToCloud(
-  uid: string,
-  settings: StoreSettings
-): Promise<void> {
-  const path = `pos_settings/${uid}`;
-  const ref = doc(db, 'pos_settings', uid);
-  const baseFields = {
-    storeName: clampString(settings.storeName, 120, 'FOUR GIFTS STORE') || 'FOUR GIFTS STORE',
-    subtitle: clampString(settings.subtitle, 160),
-    address: clampString(settings.address, 200),
-    contactPhone: clampString(settings.contactNumber, 60),
-    tinOrPermit: '',
-    footerMessage: clampString(settings.footerMessage, 240),
-    paperSize: settings.paperSize === '80mm' ? '80mm' : '58mm',
-    autoPrint: Boolean(settings.autoPrint),
-  };
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        ...baseFields,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        ...baseFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function saveProductToCloud(
-  uid: string,
-  product: Product,
-  knownExists?: boolean
-): Promise<void> {
-  const safeId = sanitizeSafeId(product.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_products/${docId}`;
-  const ref = doc(db, 'pos_products', docId);
-  const editableFields = {
-    barcode: clampString(product.barcode, 64, safeId) || safeId,
-    name: clampString(product.name, 160, 'Unnamed Product') || 'Unnamed Product',
-    category: clampString(product.category, 80, 'General') || 'General',
-    costPrice: clampNumber(product.capitalPrice, 0, 10000000),
-    sellingPrice: clampNumber(product.sellingPrice, 0, 10000000),
-    stock: clampNumber(product.stock, -100000, 1000000),
-  };
-
-  try {
-    const exists =
-      knownExists !== undefined ? knownExists : (await getDoc(ref)).exists();
-    if (exists) {
-      await updateDoc(ref, {
-        ...editableFields,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        ...editableFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function deleteProductFromCloud(
-  uid: string,
-  productId: string
-): Promise<void> {
-  const safeId = sanitizeSafeId(productId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_products/${docId}`;
-  const ref = doc(db, 'pos_products', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function saveSaleToCloud(
-  uid: string,
-  sale: SaleTransaction
-): Promise<void> {
-  const safeId = sanitizeSafeId(sale.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_sales/${docId}`;
-  const ref = doc(db, 'pos_sales', docId);
-
-  const boundedItems = (sale.items || []).slice(0, 50).map((item) => ({
-    productId: sanitizeSafeId(item.productId, 100),
-    barcode: clampString(item.barcode, 64, '0000') || '0000',
-    name: clampString(item.name, 160, 'Item') || 'Item',
-    category: clampString(item.category, 80, 'Gifts') || 'Gifts',
-    capitalPrice: clampNumber(item.capitalPrice, 0, 10000000),
-    originalSellingPrice: clampNumber(item.originalSellingPrice, 0, 10000000),
-    unitPrice: clampNumber(item.unitPrice, 0, 10000000),
-    quantity: clampNumber(item.quantity, 1, 100000),
-    currentStock: clampNumber(item.currentStock, -100000, 1000000),
-  }));
-
-  if (boundedItems.length === 0) {
-    boundedItems.push({
-      productId: 'p_placeholder',
-      barcode: '0000',
-      name: 'POS Item',
-      category: 'Gifts',
-      capitalPrice: 0,
-      originalSellingPrice: clampNumber(sale.grandTotal, 0, 10000000),
-      unitPrice: clampNumber(sale.grandTotal, 0, 10000000),
-      quantity: 1,
-      currentStock: 0,
-    });
-  }
-
-  const cloudPaymentType =
-    sale.splitToUtang && sale.paymentType === 'CASH'
-      ? 'SPLIT_CASH_UTANG'
-      : sale.paymentType === 'GCASH' || sale.paymentType === 'UTANG'
-      ? sale.paymentType
-      : 'CASH';
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      const existingData = snap.data();
-      if (existingData.status !== 'VOIDED' && sale.voided) {
-        await updateDoc(ref, {
-          status: 'VOIDED',
-          voidedAt: clampString(
-            sanitizeLocaleDateString(sale.voidedAt),
-            64
-          ),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        receiptNo: clampString(sale.receiptNo, 64, '#FGS-0001') || '#FGS-0001',
-        timestamp: clampString(
-          sanitizeLocaleDateString(sale.createdAt),
-          64,
-          new Date().toISOString()
-        ) || new Date().toISOString(),
-        items: boundedItems,
-        subtotal: clampNumber(sale.subtotal, 0, 10000000),
-        discount: clampNumber(sale.discount, 0, 10000000),
-        total: clampNumber(sale.grandTotal, 0, 10000000),
-        totalProfit: clampNumber(sale.netProfit, -10000000, 10000000),
-        totalItems: clampNumber(sale.totalItems, 1, 100000),
-        paymentType: cloudPaymentType,
-        amountTendered: clampNumber(sale.amountTendered, 0, 10000000),
-        change: clampNumber(sale.changeGiven, 0, 10000000),
-        utangAmount: clampNumber(sale.utangAmount, 0, 10000000),
-        customerName: clampString(sale.customerName, 120),
-        gcashRef: clampString(sale.gcashRefNo, 80),
-        dueDateNote: clampString(sale.dueDateOrNote, 200),
-        status: sale.voided ? 'VOIDED' : 'COMPLETED',
-        voidedAt: sale.voided
-          ? clampString(sanitizeLocaleDateString(sale.voidedAt), 64)
-          : '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function saveUtangPaymentToCloud(
-  uid: string,
-  payment: UtangPaymentTransaction
-): Promise<void> {
-  const safeId = sanitizeSafeId(payment.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_utang_payments/${docId}`;
-  const ref = doc(db, 'pos_utang_payments', docId);
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        gcashRef: clampString(payment.gcashRefNo, 80),
-        note: clampString(payment.note, 200),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        receiptNo: clampString(payment.receiptNo, 64, '#UTG-0001') || '#UTG-0001',
-        timestamp: clampString(
-          sanitizeLocaleDateString(payment.createdAt),
-          64,
-          new Date().toISOString()
-        ) || new Date().toISOString(),
-        customerName: clampString(payment.customerName, 120, 'Customer') || 'Customer',
-        paymentMethod: payment.paymentMethod === 'GCASH' ? 'GCASH' : 'CASH',
-        gcashRef: clampString(payment.gcashRefNo, 80),
-        previousBalance: clampNumber(payment.previousBalance, 0, 10000000),
-        amountPaid: clampNumber(payment.amountPaid, 0.01, 10000000),
-        remainingBalance: clampNumber(payment.remainingBalance, 0, 10000000),
-        note: clampString(payment.note, 200),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function deleteSaleFromCloud(
-  uid: string,
-  saleId: string
-): Promise<void> {
-  const safeId = sanitizeSafeId(saleId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_sales/${docId}`;
-  const ref = doc(db, 'pos_sales', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function deleteUtangPaymentFromCloud(
-  uid: string,
-  paymentId: string
-): Promise<void> {
-  const safeId = sanitizeSafeId(paymentId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_utang_payments/${docId}`;
-  const ref = doc(db, 'pos_utang_payments', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function saveShiftToCloud(
-  uid: string,
-  shift: DailyShiftRecord
-): Promise<void> {
-  const validDayKey = normalizeDayKeyString(shift.dateKey);
-  const docId = makeCloudDocId(uid, validDayKey);
-  const path = `pos_shifts/${docId}`;
-  const ref = doc(db, 'pos_shifts', docId);
-
-  const isClosed = shift.actualClosingCashCounted !== undefined;
-  const editableFields = {
-    openingFloat: clampNumber(shift.openingFloat, 0, 10000000),
-    openedAt: clampString(
-      sanitizeLocaleDateString(shift.openedAt),
-      64,
-      new Date().toISOString()
-    ) || new Date().toISOString(),
-    status: isClosed ? 'CLOSED' : 'OPEN',
-    closingCountedCash: clampNumber(shift.actualClosingCashCounted ?? 0, 0, 10000000),
-    expectedCashAtClose: 0,
-    variance: 0,
-    closingNote: clampString(shift.closingNote, 200),
-    closedAt: isClosed
-      ? clampString(sanitizeLocaleDateString(shift.closedAt), 64)
-      : '',
-  };
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        ...editableFields,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        dayKey: validDayKey,
-        ...editableFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function saveAdjustmentToCloud(
-  uid: string,
-  adj: CashDrawerAdjustment
-): Promise<void> {
-  const safeId = sanitizeSafeId(adj.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_adjustments/${docId}`;
-  const ref = doc(db, 'pos_adjustments', docId);
-  const validDayKey = normalizeDayKeyString(adj.createdAt);
-  const cloudType = adj.type === 'CASH_IN' ? 'CASH_IN' : 'CASH_OUT';
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        type: cloudType,
-        amount: clampNumber(adj.amount, 0.01, 10000000),
-        reason: clampString(adj.reason, 200, 'Store adjustment') || 'Store adjustment',
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        dayKey: validDayKey,
-        timestamp: clampString(
-          sanitizeLocaleDateString(adj.createdAt),
-          64,
-          new Date().toISOString()
-        ) || new Date().toISOString(),
-        type: cloudType,
-        amount: clampNumber(adj.amount, 0.01, 10000000),
-        reason: clampString(adj.reason, 200, 'Store adjustment') || 'Store adjustment',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function deleteAdjustmentFromCloud(
-  uid: string,
-  adjustmentId: string
-): Promise<void> {
-  const safeId = sanitizeSafeId(adjustmentId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_adjustments/${docId}`;
-  const ref = doc(db, 'pos_adjustments', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export async function saveParkedCartToCloud(
-  uid: string,
-  parked: ParkedCart
-): Promise<void> {
-  const safeId = sanitizeSafeId(parked.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_parked_carts/${docId}`;
-  const ref = doc(db, 'pos_parked_carts', docId);
-
-  const boundedItems = (parked.items || []).slice(0, 50).map((item) => ({
-    productId: sanitizeSafeId(item.productId, 100),
-    barcode: clampString(item.barcode, 64, '0000') || '0000',
-    name: clampString(item.name, 160, 'Item') || 'Item',
-    category: clampString(item.category, 80, 'Gifts') || 'Gifts',
-    capitalPrice: clampNumber(item.capitalPrice, 0, 10000000),
-    originalSellingPrice: clampNumber(item.originalSellingPrice, 0, 10000000),
-    unitPrice: clampNumber(item.unitPrice, 0, 10000000),
-    quantity: clampNumber(item.quantity, 1, 100000),
-    currentStock: clampNumber(item.currentStock, -100000, 1000000),
-  }));
-
-  if (boundedItems.length === 0) return;
-
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        label: clampString(parked.label, 120, 'Parked Cart') || 'Parked Cart',
-        note: clampString(parked.note || parked.customerName, 200),
-        discount: clampNumber(parked.discount, 0, 10000000),
-        items: boundedItems,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        label: clampString(parked.label, 120, 'Parked Cart') || 'Parked Cart',
-        note: clampString(parked.note || parked.customerName, 200),
-        discount: clampNumber(parked.discount, 0, 10000000),
-        parkedAt: clampString(
-          sanitizeLocaleDateString(parked.createdAt),
-          64,
-          new Date().toISOString()
-        ) || new Date().toISOString(),
-        items: boundedItems,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function deleteParkedCartFromCloud(
-  uid: string,
-  parkedId: string
-): Promise<void> {
-  const safeId = sanitizeSafeId(parkedId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_parked_carts/${docId}`;
-  const ref = doc(db, 'pos_parked_carts', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
 /**
- * Optional Google Apps Script Web App Webhook Push (CORS preflight bypass via text/plain;charset=utf-8 + no-cors fallback)
+ * CORS-safe POST helper for Google Apps Script Web App.
+ * Uses text/plain;charset=utf-8 to avoid CORS preflight failures on script.google.com.
  */
-async function pushToGoogleAppsScriptWebhook(state: FullStoreState): Promise<void> {
-  let scriptUrl = '';
-  try {
-    scriptUrl = (localStorage.getItem(CLOUD_STORAGE_KEYS.GAS_WEBHOOK_URL) || '').trim();
-  } catch {
-    return;
+async function postToAppsScript(
+  payload: Record<string, unknown>,
+  urlOverride?: string
+): Promise<Record<string, unknown>> {
+  const url = (urlOverride !== undefined ? urlOverride : getStoredApiUrl()).trim();
+  if (!url) {
+    throw new Error('No Google Apps Script Web App URL configured');
   }
-  if (!scriptUrl || !scriptUrl.startsWith('https://script.google.com/')) return;
 
-  const payload = JSON.stringify({
-    action: 'SYNC_ALL',
-    ...state,
-    timestamp: new Date().toISOString(),
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'text/plain;charset=utf-8',
+    },
+    body: JSON.stringify(payload),
+    redirect: 'follow',
   });
 
+  if (!response.ok) {
+    throw new Error(`Cloud server returned HTTP ${response.status}`);
+  }
+
   try {
-    await fetch(scriptUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: payload,
-      redirect: 'follow',
-    });
-  } catch {
-    try {
-      await fetch(scriptUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: payload,
-      });
-    } catch {
-      // ignore webhook network errors
+    const json = (await response.json()) as Record<string, unknown>;
+    if (json && json.status === 'error') {
+      throw new Error(String(json.message || 'Apps Script returned an error'));
     }
+    return json;
+  } catch (err) {
+    if (err instanceof Error && err.message !== 'Unexpected end of JSON input') {
+      throw err;
+    }
+    return { status: 'success' };
   }
 }
 
 /**
- * Write Pipeline: saveAllToCloud (syncFullStoreStateToCloud)
- * Reconciles the complete L1 store state into the L2 Cloud Store:
- * - Removes any deleted/orphan documents in Firestore that are no longer in `state`
- * - Upserts all current documents
- * - Touches `pos_settings/{uid}.updatedAt` last to notify all other connected devices
+ * Tests connectivity to a Google Apps Script Web App URL.
  */
-let activeSaveChain: Promise<void> = Promise.resolve();
-
-export interface TargetedCloudDelta {
-  settings: StoreSettings;
-  upsertProducts?: Product[];
-  deleteProductIds?: string[];
-  upsertSales?: SaleTransaction[];
-  deleteSaleIds?: string[];
-  upsertUtangPayments?: UtangPaymentTransaction[];
-  deleteUtangPaymentIds?: string[];
-  upsertShifts?: DailyShiftRecord[];
-  upsertAdjustments?: CashDrawerAdjustment[];
-  deleteAdjustmentIds?: string[];
-  upsertParkedCarts?: ParkedCart[];
-  deleteParkedCartIds?: string[];
-}
-
-/**
- * Lightweight 1-document check against `pos_settings/{uid}.updatedAt`
- * so polling and focus checks avoid re-downloading 17,000+ products when nothing changed.
- */
-export async function fetchCloudPulseTimestampMs(
-  uid: string
-): Promise<number | null> {
-  const settingsRef = doc(db, 'pos_settings', uid);
-  const snap = await fetchDocFresh(settingsRef);
-  if (!snap.exists()) return null;
-  const d = snap.data() as Record<string, unknown>;
-  const ts = d.updatedAt as { toMillis?: () => number; toDate?: () => Date } | undefined;
-  if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
-  if (ts && typeof ts.toDate === 'function') return ts.toDate().getTime();
-  return null;
-}
-
-/**
- * Fast Targeted Write Pipeline for routine POS actions (add/edit/restock/delete product,
- * complete/void sale, Utang payment, shift, adjustment, parked cart, settings).
- * Writes ONLY the changed document(s) + touches `pos_settings/{uid}.updatedAt` without reading 17,000+ products.
- */
-export function syncTargetedCloudDelta(
-  uid: string,
-  delta: TargetedCloudDelta
-): Promise<number | null> {
-  let resultPulseMs: number | null = null;
-  const runDelta = async () => {
-    const ops: Array<Promise<void>> = [];
-
-    if (delta.upsertProducts?.length) {
-      for (const p of delta.upsertProducts) {
-        ops.push(saveProductToCloud(uid, p));
-      }
+export async function testCloudConnection(
+  url: string
+): Promise<{ success: boolean; message: string }> {
+  const cleaned = url.trim();
+  if (!cleaned) {
+    return {
+      success: false,
+      message: 'Please paste your Google Apps Script Web App URL ending in /exec first.',
+    };
+  }
+  try {
+    const sep = cleaned.includes('?') ? '&' : '?';
+    const fetchUrl = `${cleaned}${sep}action=ping&_test=${Date.now()}`;
+    const res = await fetch(fetchUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'follow',
+    });
+    if (!res.ok) {
+      return {
+        success: false,
+        message: `Received HTTP ${res.status}. Make sure the Apps Script is deployed as Web App with "Who has access: Anyone".`,
+      };
     }
-    if (delta.deleteProductIds?.length) {
-      for (const id of delta.deleteProductIds) {
-        ops.push(deleteProductFromCloud(uid, id));
-      }
-    }
-    if (delta.upsertSales?.length) {
-      for (const s of delta.upsertSales) {
-        ops.push(saveSaleToCloud(uid, s));
-      }
-    }
-    if (delta.deleteSaleIds?.length) {
-      for (const id of delta.deleteSaleIds) {
-        ops.push(deleteSaleFromCloud(uid, id));
-      }
-    }
-    if (delta.upsertUtangPayments?.length) {
-      for (const u of delta.upsertUtangPayments) {
-        ops.push(saveUtangPaymentToCloud(uid, u));
-      }
-    }
-    if (delta.deleteUtangPaymentIds?.length) {
-      for (const id of delta.deleteUtangPaymentIds) {
-        ops.push(deleteUtangPaymentFromCloud(uid, id));
-      }
-    }
-    if (delta.upsertShifts?.length) {
-      for (const sh of delta.upsertShifts) {
-        ops.push(saveShiftToCloud(uid, sh));
-      }
-    }
-    if (delta.upsertAdjustments?.length) {
-      for (const adj of delta.upsertAdjustments) {
-        ops.push(saveAdjustmentToCloud(uid, adj));
-      }
-    }
-    if (delta.deleteAdjustmentIds?.length) {
-      for (const id of delta.deleteAdjustmentIds) {
-        ops.push(deleteAdjustmentFromCloud(uid, id));
-      }
-    }
-    if (delta.upsertParkedCarts?.length) {
-      for (const pk of delta.upsertParkedCarts) {
-        ops.push(saveParkedCartToCloud(uid, pk));
-      }
-    }
-    if (delta.deleteParkedCartIds?.length) {
-      for (const id of delta.deleteParkedCartIds) {
-        ops.push(deleteParkedCartFromCloud(uid, id));
-      }
-    }
-
-    if (ops.length > 0) {
-      await Promise.all(ops);
-    }
-
-    // Touch settings updatedAt last to pulse other connected devices
-    await saveSettingsToCloud(uid, delta.settings);
-    resultPulseMs = await fetchCloudPulseTimestampMs(uid);
-
-    const nowIso = new Date().toISOString();
     try {
-      localStorage.setItem(CLOUD_STORAGE_KEYS.LAST_SYNC, nowIso);
-      if (resultPulseMs !== null) {
-        localStorage.setItem(
-          CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
-          String(resultPulseMs)
-        );
-        if (delta.upsertProducts?.length || delta.deleteProductIds?.length) {
-          localStorage.setItem(
-            CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
-            String(resultPulseMs)
-          );
-        }
+      const data = (await res.json()) as Record<string, unknown>;
+      if (data && data.status === 'error') {
+        return {
+          success: false,
+          message: `Script error: ${String(data.message || 'Unknown error')}`,
+        };
       }
     } catch {
-      // ignore storage errors
+      // Response was HTTP 200 even if non-JSON
     }
-  };
-
-  activeSaveChain = activeSaveChain.then(runDelta, runDelta);
-  return activeSaveChain.then(() => resultPulseMs);
+    return {
+      success: true,
+      message: 'Connection Successful! Google Apps Script Web App is live and ready to auto-sync.',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Network/CORS error';
+    return {
+      success: false,
+      message: `Connection failed: ${msg}. Ensure the script is deployed as Web App with "Execute as: Me" and "Who has access: Anyone".`,
+    };
+  }
 }
 
-export function syncFullStoreStateToCloud(
-  uid: string,
-  state: FullStoreState,
-  _replaceExisting = false
-): Promise<void> {
-  const runSave = async () => {
-    const [
-      existingProductsSnap,
-      existingSalesSnap,
-      existingUtangSnap,
-      existingShiftsSnap,
-      existingAdjustmentsSnap,
-      existingParkedSnap,
-    ] = await Promise.all([
-      getDocs(query(collection(db, 'pos_products'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'pos_sales'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'pos_utang_payments'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'pos_shifts'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'pos_adjustments'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'pos_parked_carts'), where('ownerId', '==', uid))),
-    ]);
-
-    const wantedProductDocIds = new Set(
-      state.products.map((p) => makeCloudDocId(uid, sanitizeSafeId(p.id, 100)))
-    );
-    const wantedSaleDocIds = new Set(
-      state.sales.map((s) => makeCloudDocId(uid, sanitizeSafeId(s.id, 100)))
-    );
-    const wantedUtangDocIds = new Set(
-      state.utangPayments.map((u) => makeCloudDocId(uid, sanitizeSafeId(u.id, 100)))
-    );
-    const wantedShiftDocIds = new Set(
-      state.shifts.map((sh) => makeCloudDocId(uid, normalizeDayKeyString(sh.dateKey)))
-    );
-    const wantedAdjDocIds = new Set(
-      state.adjustments.map((a) => makeCloudDocId(uid, sanitizeSafeId(a.id, 100)))
-    );
-    const wantedParkedDocIds = new Set(
-      state.parkedCarts.map((pk) => makeCloudDocId(uid, sanitizeSafeId(pk.id, 100)))
-    );
-
-    const orphanDeleteRefs: DocumentReference[] = [];
-    existingProductsSnap.docs.forEach((d) => {
-      if (!wantedProductDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-    existingSalesSnap.docs.forEach((d) => {
-      if (!wantedSaleDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-    existingUtangSnap.docs.forEach((d) => {
-      if (!wantedUtangDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-    existingShiftsSnap.docs.forEach((d) => {
-      if (!wantedShiftDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-    existingAdjustmentsSnap.docs.forEach((d) => {
-      if (!wantedAdjDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-    existingParkedSnap.docs.forEach((d) => {
-      if (!wantedParkedDocIds.has(d.id)) orphanDeleteRefs.push(d.ref);
-    });
-
-    // Commit orphan deletes in Firestore writeBatch chunks (<= 350 ops per batch)
-    const BATCH_LIMIT = 350;
-    for (let i = 0; i < orphanDeleteRefs.length; i += BATCH_LIMIT) {
-      const batch = writeBatch(db);
-      const slice = orphanDeleteRefs.slice(i, i + BATCH_LIMIT);
-      for (const ref of slice) {
-        batch.delete(ref);
-      }
-      await batch.commit();
-    }
-
-    // Upsert only changed or missing products using chunked Firestore writeBatch
-    const existingProductsMap = new Map(
-      existingProductsSnap.docs.map((d) => [d.id, d.data()])
-    );
-    const pendingProductOps: Array<{
-      ref: DocumentReference;
-      isUpdate: boolean;
-      data: Record<string, unknown>;
-    }> = [];
-
-    for (const p of state.products) {
-      const safeId = sanitizeSafeId(p.id, 100);
-      const docId = makeCloudDocId(uid, safeId);
-      const existing = existingProductsMap.get(docId);
-      const barcode = clampString(p.barcode, 64, safeId) || safeId;
-      const name = clampString(p.name, 160, 'Unnamed Product') || 'Unnamed Product';
-      const category = clampString(p.category, 80, 'General') || 'General';
-      const costPrice = clampNumber(p.capitalPrice, 0, 10000000);
-      const sellingPrice = clampNumber(p.sellingPrice, 0, 10000000);
-      const stock = clampNumber(p.stock, -100000, 1000000);
-
-      if (
-        existing &&
-        existing.barcode === barcode &&
-        existing.name === name &&
-        existing.category === category &&
-        Number(existing.costPrice) === costPrice &&
-        Number(existing.sellingPrice) === sellingPrice &&
-        Number(existing.stock) === stock
-      ) {
-        continue;
-      }
-
-      const ref = doc(db, 'pos_products', docId);
-      if (existing) {
-        pendingProductOps.push({
-          ref,
-          isUpdate: true,
-          data: {
-            barcode,
-            name,
-            category,
-            costPrice,
-            sellingPrice,
-            stock,
-            updatedAt: serverTimestamp(),
-          },
-        });
-      } else {
-        pendingProductOps.push({
-          ref,
-          isUpdate: false,
-          data: {
-            ownerId: uid,
-            id: safeId,
-            barcode,
-            name,
-            category,
-            costPrice,
-            sellingPrice,
-            stock,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-        });
-      }
-    }
-
-    for (let i = 0; i < pendingProductOps.length; i += BATCH_LIMIT) {
-      const batch = writeBatch(db);
-      const slice = pendingProductOps.slice(i, i + BATCH_LIMIT);
-      for (const op of slice) {
-        if (op.isUpdate) {
-          batch.update(op.ref, op.data);
-        } else {
-          batch.set(op.ref, op.data);
-        }
-      }
-      await batch.commit();
-    }
-
-    // Upsert only new or newly-voided sales
-    const existingSalesMap = new Map(
-      existingSalesSnap.docs.map((d) => [d.id, d.data()])
-    );
-    const saleWrites = state.sales.map(async (s) => {
-      const safeId = sanitizeSafeId(s.id, 100);
-      const docId = makeCloudDocId(uid, safeId);
-      const existing = existingSalesMap.get(docId);
-      const wantedStatus = s.voided ? 'VOIDED' : 'COMPLETED';
-      if (existing && existing.status === wantedStatus) {
-        return;
-      }
-      if (existing && existing.status === 'VOIDED' && wantedStatus === 'COMPLETED') {
-        await deleteDoc(doc(db, 'pos_sales', docId));
-      }
-      await saveSaleToCloud(uid, s);
-    });
-
-    // Upsert only new or changed utang payments
-    const existingUtangMap = new Map(
-      existingUtangSnap.docs.map((d) => [d.id, d.data()])
-    );
-    const utangWrites = state.utangPayments.map(async (u) => {
-      const safeId = sanitizeSafeId(u.id, 100);
-      const docId = makeCloudDocId(uid, safeId);
-      const existing = existingUtangMap.get(docId);
-      if (
-        existing &&
-        Number(existing.amountPaid) === clampNumber(u.amountPaid, 0.01, 10000000) &&
-        String(existing.note || '') === clampString(u.note, 200)
-      ) {
-        return;
-      }
-      await saveUtangPaymentToCloud(uid, u);
-    });
-
-    // Upsert only new or changed shifts
-    const existingShiftsMap = new Map(
-      existingShiftsSnap.docs.map((d) => [d.id, d.data()])
-    );
-    const shiftWrites = state.shifts.map(async (sh) => {
-      const validDayKey = normalizeDayKeyString(sh.dateKey);
-      const docId = makeCloudDocId(uid, validDayKey);
-      const existing = existingShiftsMap.get(docId);
-      const isClosed = sh.actualClosingCashCounted !== undefined;
-      const status = isClosed ? 'CLOSED' : 'OPEN';
-      const openingFloat = clampNumber(sh.openingFloat, 0, 10000000);
-      const closingCountedCash = clampNumber(sh.actualClosingCashCounted ?? 0, 0, 10000000);
-      if (
-        existing &&
-        Number(existing.openingFloat) === openingFloat &&
-        existing.status === status &&
-        Number(existing.closingCountedCash) === closingCountedCash &&
-        String(existing.closingNote || '') === clampString(sh.closingNote, 200)
-      ) {
-        return;
-      }
-      await saveShiftToCloud(uid, sh);
-    });
-
-    // Upsert only new or changed adjustments
-    const existingAdjMap = new Map(
-      existingAdjustmentsSnap.docs.map((d) => [d.id, d.data()])
-    );
-    const adjWrites = state.adjustments.map(async (adj) => {
-      const safeId = sanitizeSafeId(adj.id, 100);
-      const docId = makeCloudDocId(uid, safeId);
-      const existing = existingAdjMap.get(docId);
-      const cloudType = adj.type === 'CASH_IN' ? 'CASH_IN' : 'CASH_OUT';
-      if (
-        existing &&
-        existing.type === cloudType &&
-        Number(existing.amount) === clampNumber(adj.amount, 0.01, 10000000) &&
-        existing.reason === (clampString(adj.reason, 200, 'Store adjustment') || 'Store adjustment')
-      ) {
-        return;
-      }
-      await saveAdjustmentToCloud(uid, adj);
-    });
-
-    // Upsert parked carts
-    const parkedWrites = state.parkedCarts.map((pk) => saveParkedCartToCloud(uid, pk));
-
-    await Promise.all([
-      ...saleWrites,
-      ...utangWrites,
-      ...shiftWrites,
-      ...adjWrites,
-      ...parkedWrites,
-    ]);
-
-    // Commit settings & touch updatedAt last so listeners on other devices pull the completed state
-    await saveSettingsToCloud(uid, state.settings);
-
-    // Also push to optional Google Apps Script webhook if configured
-    await pushToGoogleAppsScriptWebhook(state);
-
-    const nowIso = new Date().toISOString();
-    try {
-      localStorage.setItem(CLOUD_STORAGE_KEYS.LAST_SYNC, nowIso);
-    } catch {
-      // ignore storage errors
-    }
+function normalizeRemoteSettings(raw: unknown): StoreSettings {
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    storeName: String(s.storeName || DEFAULT_STORE_SETTINGS.storeName),
+    subtitle: String(s.subtitle ?? DEFAULT_STORE_SETTINGS.subtitle),
+    address: String(s.address ?? DEFAULT_STORE_SETTINGS.address),
+    contactNumber: String(s.contactNumber ?? s.contactPhone ?? DEFAULT_STORE_SETTINGS.contactNumber),
+    footerMessage: String(s.footerMessage ?? DEFAULT_STORE_SETTINGS.footerMessage),
+    paperSize: s.paperSize === '80mm' ? '80mm' : '58mm',
+    autoPrint: s.autoPrint !== undefined ? Boolean(s.autoPrint) : DEFAULT_STORE_SETTINGS.autoPrint,
   };
+}
 
-  activeSaveChain = activeSaveChain.then(runSave, runSave);
-  return activeSaveChain;
+function normalizeRemoteDevices(raw: unknown): PosDeviceRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+    .map((d) => ({
+      id: sanitizeSafeId(String(d.id || ''), 100),
+      deviceName: clampString(String(d.deviceName || 'Device'), 120, 'Device'),
+      userAgent: clampString(String(d.userAgent || ''), 240),
+      status:
+        d.status === 'APPROVED' || d.status === 'REJECTED'
+          ? d.status
+          : ('PENDING' as DeviceAccessStatus),
+      requestedAt: sanitizeLocaleDateString(String(d.requestedAt || '')),
+      approvedBy: clampString(String(d.approvedBy || ''), 120),
+      updatedAt: sanitizeLocaleDateString(String(d.updatedAt || '')),
+    }));
 }
 
 /**
- * Read & Reconciliation Pipeline: fetchStoreStateFromCloud (GET_ALL equivalent)
- * Pulls fresh authoritative documents directly from the server, normalizes locale dates,
- * and returns `{ isEmpty, state }`.
+ * Pulls full POS operational state + catalog overrides + device approvals from Google Apps Script.
  */
-export async function fetchStoreStateFromCloud(
-  uid: string
-): Promise<{
+export async function fetchStoreStateFromCloud(): Promise<{
   isEmpty: boolean;
-  settingsUpdatedAtMs: number | null;
+  updatedAt: string | null;
   state: FullStoreState;
+  devices: PosDeviceRecord[];
 }> {
-  const settingsRef = doc(db, 'pos_settings', uid);
-  const [
-    settingsSnap,
-    productsSnap,
-    salesSnap,
-    utangSnap,
-    shiftsSnap,
-    adjustmentsSnap,
-    parkedSnap,
-  ] = await Promise.all([
-    fetchDocFresh(settingsRef),
-    fetchDocsFresh(query(collection(db, 'pos_products'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_sales'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_utang_payments'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_shifts'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_adjustments'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_parked_carts'), where('ownerId', '==', uid))),
-  ]);
+  const url = getStoredApiUrl();
+  if (!url) {
+    throw new Error('No Google Apps Script Web App URL configured');
+  }
+
+  const sep = url.includes('?') ? '&' : '?';
+  const fetchUrl = `${url}${sep}action=load&_t=${Date.now()}`;
+  const response = await fetch(fetchUrl, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    redirect: 'follow',
+  });
+
+  if (!response.ok) {
+    throw new Error(`Cloud server returned HTTP ${response.status}`);
+  }
+
+  const result = (await response.json()) as Record<string, unknown>;
+  if (result && result.status === 'error') {
+    throw new Error(String(result.message || 'Apps Script load failed'));
+  }
+
+  const rawSettings = result.settings;
+  const hasSettings = Boolean(
+    rawSettings &&
+      typeof rawSettings === 'object' &&
+      Object.keys(rawSettings as Record<string, unknown>).length > 0
+  );
+  const productOverrides: Product[] = Array.isArray(result.productOverrides)
+    ? (result.productOverrides as Product[])
+    : [];
+  const deletedProductIds: string[] = Array.isArray(result.deletedProductIds)
+    ? (result.deletedProductIds as string[]).map((id) => String(id))
+    : [];
+  const sales: SaleTransaction[] = Array.isArray(result.sales)
+    ? (result.sales as SaleTransaction[]).map((s) => ({
+        ...s,
+        createdAt: sanitizeLocaleDateString(s.createdAt),
+        voidedAt: s.voidedAt ? sanitizeLocaleDateString(s.voidedAt) : undefined,
+      }))
+    : [];
+  const utangPayments: UtangPaymentTransaction[] = Array.isArray(result.utangPayments)
+    ? (result.utangPayments as UtangPaymentTransaction[]).map((u) => ({
+        ...u,
+        createdAt: sanitizeLocaleDateString(u.createdAt),
+      }))
+    : [];
+  const shifts: DailyShiftRecord[] = Array.isArray(result.shifts)
+    ? (result.shifts as DailyShiftRecord[]).map((sh) => ({
+        ...sh,
+        dateKey: normalizeDayKeyString(sh.dateKey),
+        openedAt: sanitizeLocaleDateString(sh.openedAt),
+        closedAt: sh.closedAt ? sanitizeLocaleDateString(sh.closedAt) : undefined,
+      }))
+    : [];
+  const adjustments: CashDrawerAdjustment[] = Array.isArray(result.adjustments)
+    ? (result.adjustments as CashDrawerAdjustment[]).map((adj) => ({
+        ...adj,
+        createdAt: sanitizeLocaleDateString(adj.createdAt),
+      }))
+    : [];
+  const parkedCarts: ParkedCart[] = Array.isArray(result.parkedCarts)
+    ? (result.parkedCarts as ParkedCart[]).map((pk) => ({
+        ...pk,
+        createdAt: sanitizeLocaleDateString(pk.createdAt),
+      }))
+    : [];
+  const devices = normalizeRemoteDevices(result.devices);
 
   const isEmpty =
-    !settingsSnap.exists() &&
-    productsSnap.empty &&
-    salesSnap.empty &&
-    utangSnap.empty &&
-    shiftsSnap.empty;
+    result.isEmpty === true ||
+    (!hasSettings &&
+      productOverrides.length === 0 &&
+      deletedProductIds.length === 0 &&
+      sales.length === 0 &&
+      utangPayments.length === 0 &&
+      shifts.length === 0 &&
+      adjustments.length === 0 &&
+      parkedCarts.length === 0);
 
-  const sData = settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : {};
-  const sUpdatedTs = sData.updatedAt as { toMillis?: () => number; toDate?: () => Date } | undefined;
-  const settingsUpdatedAtMs =
-    sUpdatedTs && typeof sUpdatedTs.toMillis === 'function'
-      ? sUpdatedTs.toMillis()
-      : sUpdatedTs && typeof sUpdatedTs.toDate === 'function'
-      ? sUpdatedTs.toDate().getTime()
-      : null;
-  const settings: StoreSettings = {
-    storeName: String(sData.storeName || 'FOUR GIFTS STORE'),
-    subtitle: String(sData.subtitle ?? 'Gifts, Wrappers, Toys & Everyday Essentials'),
-    address: String(sData.address ?? 'Poblacion Market Road, Brgy. San Jose'),
-    contactNumber: String(sData.contactPhone ?? '0917-555-0444'),
-    footerMessage: String(sData.footerMessage ?? 'Thank you for shopping at Four Gifts Store!'),
-    paperSize: sData.paperSize === '80mm' ? '80mm' : '58mm',
-    autoPrint: sData.autoPrint !== undefined ? Boolean(sData.autoPrint) : true,
-  };
+  const products = applyCatalogDelta(INITIAL_PRODUCTS, productOverrides, deletedProductIds);
+  const settings = normalizeRemoteSettings(rawSettings);
 
-  const products: Product[] = productsSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const ts = d.updatedAt as { toDate?: () => Date } | undefined;
-      return {
-        id: String(d.id || docSnap.id),
-        barcode: String(d.barcode || ''),
-        name: String(d.name || 'Unnamed Product'),
-        category: String(d.category || 'General'),
-        capitalPrice: Number(d.costPrice ?? 0),
-        sellingPrice: Number(d.sellingPrice ?? 0),
-        stock: Number(d.stock ?? 0),
-        note: '',
-        updatedAt: ts && typeof ts.toDate === 'function' ? ts.toDate().toISOString() : '2026-01-01T00:00:00.000Z',
-      };
-    })
-    .sort((a, b) => (a.barcode < b.barcode ? -1 : a.barcode > b.barcode ? 1 : 0));
-
-  const sales: SaleTransaction[] = salesSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const isSplit = d.paymentType === 'SPLIT_CASH_UTANG';
-      const mappedPaymentType: 'CASH' | 'GCASH' | 'UTANG' =
-        d.paymentType === 'GCASH'
-          ? 'GCASH'
-          : d.paymentType === 'UTANG'
-          ? 'UTANG'
-          : 'CASH';
-      const grandTotal = Number(d.total ?? 0);
-      const netProfit = Number(d.totalProfit ?? 0);
-      const amountTendered = Number(d.amountTendered ?? 0);
-      const utangAmount = Number(d.utangAmount ?? 0);
-      const paidPortion = Math.max(0, grandTotal - utangAmount);
-      const cashCollected =
-        mappedPaymentType === 'CASH' ||
-        (mappedPaymentType === 'UTANG' && amountTendered > 0)
-          ? paidPortion
-          : 0;
-      const gcashCollected = mappedPaymentType === 'GCASH' ? paidPortion : 0;
-
-      const rawItems: CartItem[] = ((d.items as Record<string, unknown>[]) || []).map(
-        (it) => ({
-          productId: String(it.productId || 'p_item'),
-          barcode: String(it.barcode || '0000'),
-          name: String(it.name || 'Item'),
-          category: String(it.category || 'Gifts'),
-          unitPrice: Number(it.unitPrice ?? 0),
-          originalSellingPrice: Number(it.originalSellingPrice ?? it.unitPrice ?? 0),
-          capitalPrice: Number(it.capitalPrice ?? it.costPrice ?? 0),
-          quantity: Number(it.quantity ?? 1),
-          currentStock: Number(it.currentStock ?? 0),
-        })
-      );
-
-      return {
-        id: String(d.id || docSnap.id),
-        receiptNo: String(d.receiptNo || '#FGS-0001'),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        items: rawItems,
-        totalItems: Number(d.totalItems ?? 1),
-        subtotal: Number(d.subtotal ?? grandTotal),
-        discount: Number(d.discount ?? 0),
-        grandTotal,
-        totalCapital: Math.max(0, grandTotal - netProfit),
-        netProfit,
-        paymentType: mappedPaymentType,
-        amountTendered,
-        cashCollected,
-        gcashCollected,
-        changeGiven: Number(d.change ?? 0),
-        utangAmount,
-        splitToUtang: isSplit,
-        customerName: d.customerName ? String(d.customerName) : undefined,
-        gcashRefNo: d.gcashRef ? String(d.gcashRef) : undefined,
-        dueDateOrNote: d.dueDateNote ? String(d.dueDateNote) : undefined,
-        voided: d.status === 'VOIDED',
-        voidedAt: d.voidedAt ? sanitizeLocaleDateString(String(d.voidedAt)) : undefined,
-      };
-    })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-  const utangPayments: UtangPaymentTransaction[] = utangSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const method: 'CASH' | 'GCASH' =
-        d.paymentMethod === 'GCASH' ? 'GCASH' : 'CASH';
-      return {
-        id: String(d.id || docSnap.id),
-        receiptNo: String(d.receiptNo || '#UTG-0001'),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        customerName: String(d.customerName || 'Customer'),
-        paymentMethod: method,
-        gcashRefNo: d.gcashRef ? String(d.gcashRef) : undefined,
-        previousBalance: Number(d.previousBalance ?? 0),
-        amountPaid: Number(d.amountPaid ?? 0),
-        remainingBalance: Number(d.remainingBalance ?? 0),
-        note: d.note ? String(d.note) : undefined,
-      };
-    })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-  const shifts: DailyShiftRecord[] = shiftsSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      return {
-        dateKey: normalizeDayKeyString(String(d.dayKey || '')),
-        openingFloat: Number(d.openingFloat ?? 0),
-        openedAt: sanitizeLocaleDateString(String(d.openedAt || '')),
-        closedAt: d.closedAt ? sanitizeLocaleDateString(String(d.closedAt)) : undefined,
-        actualClosingCashCounted:
-          d.status === 'CLOSED' ? Number(d.closingCountedCash ?? 0) : undefined,
-        closingNote: d.closingNote ? String(d.closingNote) : undefined,
-      };
-    })
-    .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-
-  const adjustments: CashDrawerAdjustment[] = adjustmentsSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const adjType: 'CASH_IN' | 'EXPENSE_OUT' =
-        d.type === 'CASH_IN' ? 'CASH_IN' : 'EXPENSE_OUT';
-      return {
-        id: String(d.id || docSnap.id),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        type: adjType,
-        amount: Number(d.amount ?? 0),
-        reason: String(d.reason || 'Store adjustment'),
-      };
-    })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-  const parkedCarts: ParkedCart[] = parkedSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const rawItems: CartItem[] = ((d.items as Record<string, unknown>[]) || []).map(
-        (it) => ({
-          productId: String(it.productId || 'p_item'),
-          barcode: String(it.barcode || '0000'),
-          name: String(it.name || 'Item'),
-          category: String(it.category || 'Gifts'),
-          unitPrice: Number(it.unitPrice ?? 0),
-          originalSellingPrice: Number(it.originalSellingPrice ?? it.unitPrice ?? 0),
-          capitalPrice: Number(it.capitalPrice ?? it.costPrice ?? 0),
-          quantity: Number(it.quantity ?? 1),
-          currentStock: Number(it.currentStock ?? 0),
-        })
-      );
-      return {
-        id: String(d.id || docSnap.id),
-        label: String(d.label || 'Parked Cart'),
-        createdAt: sanitizeLocaleDateString(String(d.parkedAt || '')),
-        items: rawItems,
-        discount: Number(d.discount ?? 0),
-        customerName: d.note ? String(d.note) : undefined,
-        note: d.note ? String(d.note) : undefined,
-      };
-    })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  const nowIso = new Date().toISOString();
+  setLastSyncTime(nowIso);
 
   return {
     isEmpty,
-    settingsUpdatedAtMs,
+    updatedAt: typeof result.updatedAt === 'string' ? result.updatedAt : null,
     state: {
       settings,
       products,
@@ -1438,484 +553,471 @@ export async function fetchStoreStateFromCloud(
       adjustments,
       parkedCarts,
     },
+    devices,
   };
 }
 
-function mapProductDocSnap(docSnap: {
-  id: string;
-  data: () => Record<string, unknown>;
-}): { product: Product; updatedAtMs: number } {
-  const d = docSnap.data();
-  const ts = d.updatedAt as
-    | { toMillis?: () => number; toDate?: () => Date }
-    | undefined;
-  const updatedAtMs =
-    ts && typeof ts.toMillis === 'function'
-      ? ts.toMillis()
-      : ts && typeof ts.toDate === 'function'
-      ? ts.toDate().getTime()
-      : 0;
-  return {
-    updatedAtMs,
-    product: {
-      id: String(d.id || docSnap.id),
-      barcode: String(d.barcode || ''),
-      name: String(d.name || 'Unnamed Product'),
-      category: String(d.category || 'General'),
-      capitalPrice: Number(d.costPrice ?? 0),
-      sellingPrice: Number(d.sellingPrice ?? 0),
-      stock: Number(d.stock ?? 0),
-      note: '',
-      updatedAt:
-        updatedAtMs > 0
-          ? new Date(updatedAtMs).toISOString()
-          : '2026-01-01T00:00:00.000Z',
-    },
-  };
-}
-
-export interface IncrementalStoreDelta {
-  isEmpty: boolean;
-  settingsUpdatedAtMs: number | null;
-  remoteProductCount: number;
-  maxProductUpdatedAtMs: number;
-  overflowedDeltaLimit: boolean;
-  settings: StoreSettings;
-  changedProducts: Product[];
-  sales: SaleTransaction[];
-  utangPayments: UtangPaymentTransaction[];
-  shifts: DailyShiftRecord[];
-  adjustments: CashDrawerAdjustment[];
-  parkedCarts: ParkedCart[];
-}
+let activeSaveChain: Promise<void> = Promise.resolve();
 
 /**
- * Fast Incremental Read Pipeline:
- * Fetches all small operational collections (settings, sales, utang, shifts, adjustments, parked carts)
- * plus ONLY the `pos_products` documents modified since `sinceProductMs` (and optional pre-baseline custom docs on first sync).
- * Uses ~30 Firestore reads (~250ms, 0ms UI freeze) instead of downloading all 17,016 products!
+ * Fast Targeted Write Pipeline: pushes only changed records to Google Apps Script Web App.
  */
-export async function fetchIncrementalStoreDeltaFromCloud(
-  uid: string,
-  sinceProductMs: number,
-  includePreBaselineCustomDocs = false
-): Promise<IncrementalStoreDelta> {
-  const DELTA_LIMIT = 400;
-  const settingsRef = doc(db, 'pos_settings', uid);
-  const productsCol = collection(db, 'pos_products');
-
-  const recentProductsQuery = query(
-    productsCol,
-    where('ownerId', '==', uid),
-    where('updatedAt', '>', Timestamp.fromMillis(Math.max(0, sinceProductMs))),
-    orderBy('updatedAt', 'asc'),
-    limit(DELTA_LIMIT)
-  );
-
-  const preBaselineQuery = includePreBaselineCustomDocs
-    ? query(
-        productsCol,
-        where('ownerId', '==', uid),
-        where('updatedAt', '<', Timestamp.fromMillis(V10_CLOUD_PRE_BASELINE_CUTOFF_MS)),
-        orderBy('updatedAt', 'asc'),
-        limit(100)
-      )
-    : null;
-
-  const [
-    settingsSnap,
-    productCountSnap,
-    recentProductsSnap,
-    preBaselineSnap,
-    salesSnap,
-    utangSnap,
-    shiftsSnap,
-    adjustmentsSnap,
-    parkedSnap,
-  ] = await Promise.all([
-    fetchDocFresh(settingsRef),
-    getCountFromServer(query(productsCol, where('ownerId', '==', uid))),
-    fetchDocsFresh(recentProductsQuery),
-    preBaselineQuery ? fetchDocsFresh(preBaselineQuery) : Promise.resolve(null),
-    fetchDocsFresh(query(collection(db, 'pos_sales'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_utang_payments'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_shifts'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_adjustments'), where('ownerId', '==', uid))),
-    fetchDocsFresh(query(collection(db, 'pos_parked_carts'), where('ownerId', '==', uid))),
-  ]);
-
-  const remoteProductCount = productCountSnap.data().count;
-  const isEmpty =
-    !settingsSnap.exists() &&
-    remoteProductCount === 0 &&
-    salesSnap.empty &&
-    utangSnap.empty &&
-    shiftsSnap.empty;
-
-  const sData = settingsSnap.exists()
-    ? (settingsSnap.data() as Record<string, unknown>)
-    : {};
-  const sUpdatedTs = sData.updatedAt as
-    | { toMillis?: () => number; toDate?: () => Date }
-    | undefined;
-  const settingsUpdatedAtMs =
-    sUpdatedTs && typeof sUpdatedTs.toMillis === 'function'
-      ? sUpdatedTs.toMillis()
-      : sUpdatedTs && typeof sUpdatedTs.toDate === 'function'
-      ? sUpdatedTs.toDate().getTime()
-      : null;
-
-  const settings: StoreSettings = {
-    storeName: String(sData.storeName || 'FOUR GIFTS STORE'),
-    subtitle: String(sData.subtitle ?? 'Gifts, Wrappers, Toys & Everyday Essentials'),
-    address: String(sData.address ?? 'Poblacion Market Road, Brgy. San Jose'),
-    contactNumber: String(sData.contactPhone ?? '0917-555-0444'),
-    footerMessage: String(
-      sData.footerMessage ?? 'Thank you for shopping at Four Gifts Store!'
-    ),
-    paperSize: sData.paperSize === '80mm' ? '80mm' : '58mm',
-    autoPrint: sData.autoPrint !== undefined ? Boolean(sData.autoPrint) : true,
-  };
-
-  let maxProductUpdatedAtMs = sinceProductMs;
-  const changedById = new Map<string, Product>();
-
-  if (preBaselineSnap) {
-    for (const docSnap of preBaselineSnap.docs) {
-      const mapped = mapProductDocSnap({
-        id: docSnap.id,
-        data: () => docSnap.data() as Record<string, unknown>,
-      });
-      changedById.set(mapped.product.id, mapped.product);
-    }
+export function syncTargetedCloudDelta(delta: TargetedCloudDelta): Promise<void> {
+  if (!isCloudConfigured()) {
+    return Promise.resolve();
   }
 
-  for (const docSnap of recentProductsSnap.docs) {
-    const mapped = mapProductDocSnap({
-      id: docSnap.id,
-      data: () => docSnap.data() as Record<string, unknown>,
+  const runDelta = async () => {
+    await postToAppsScript({
+      action: 'SYNC_DELTA',
+      updatedAt: new Date().toISOString(),
+      settings: delta.settings,
+      upsertProducts: delta.upsertProducts || [],
+      deleteProductIds: delta.deleteProductIds || [],
+      upsertSales: delta.upsertSales || [],
+      deleteSaleIds: delta.deleteSaleIds || [],
+      upsertUtangPayments: delta.upsertUtangPayments || [],
+      deleteUtangPaymentIds: delta.deleteUtangPaymentIds || [],
+      upsertShifts: delta.upsertShifts || [],
+      upsertAdjustments: delta.upsertAdjustments || [],
+      deleteAdjustmentIds: delta.deleteAdjustmentIds || [],
+      upsertParkedCarts: delta.upsertParkedCarts || [],
+      deleteParkedCartIds: delta.deleteParkedCartIds || [],
     });
-    changedById.set(mapped.product.id, mapped.product);
-    if (mapped.updatedAtMs > maxProductUpdatedAtMs) {
-      maxProductUpdatedAtMs = mapped.updatedAtMs;
-    }
+    setLastSyncTime(new Date().toISOString());
+  };
+
+  activeSaveChain = activeSaveChain.then(runDelta, runDelta);
+  return activeSaveChain;
+}
+
+/**
+ * Full Store Sync Pipeline: pushes settings, compact catalog delta (overrides + deletions),
+ * sales, Utang payments, shifts, adjustments, and parked carts to Google Sheets via Apps Script.
+ */
+export function syncFullStoreStateToCloud(
+  state: FullStoreState,
+  devices?: PosDeviceRecord[]
+): Promise<void> {
+  if (!isCloudConfigured()) {
+    return Promise.resolve();
   }
 
-  const sales: SaleTransaction[] = salesSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const isSplit = d.paymentType === 'SPLIT_CASH_UTANG';
-      const mappedPaymentType: 'CASH' | 'GCASH' | 'UTANG' =
-        d.paymentType === 'GCASH'
-          ? 'GCASH'
-          : d.paymentType === 'UTANG'
-          ? 'UTANG'
-          : 'CASH';
-      const grandTotal = Number(d.total ?? 0);
-      const netProfit = Number(d.totalProfit ?? 0);
-      const amountTendered = Number(d.amountTendered ?? 0);
-      const utangAmount = Number(d.utangAmount ?? 0);
-      const paidPortion = Math.max(0, grandTotal - utangAmount);
-      const cashCollected =
-        mappedPaymentType === 'CASH' ||
-        (mappedPaymentType === 'UTANG' && amountTendered > 0)
-          ? paidPortion
-          : 0;
-      const gcashCollected = mappedPaymentType === 'GCASH' ? paidPortion : 0;
-
-      const rawItems: CartItem[] = (
-        (d.items as Record<string, unknown>[]) || []
-      ).map((it) => ({
-        productId: String(it.productId || 'p_item'),
-        barcode: String(it.barcode || '0000'),
-        name: String(it.name || 'Item'),
-        category: String(it.category || 'Gifts'),
-        unitPrice: Number(it.unitPrice ?? 0),
-        originalSellingPrice: Number(
-          it.originalSellingPrice ?? it.unitPrice ?? 0
-        ),
-        capitalPrice: Number(it.capitalPrice ?? it.costPrice ?? 0),
-        quantity: Number(it.quantity ?? 1),
-        currentStock: Number(it.currentStock ?? 0),
-      }));
-
-      return {
-        id: String(d.id || docSnap.id),
-        receiptNo: String(d.receiptNo || '#FGS-0001'),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        items: rawItems,
-        totalItems: Number(d.totalItems ?? 1),
-        subtotal: Number(d.subtotal ?? grandTotal),
-        discount: Number(d.discount ?? 0),
-        grandTotal,
-        totalCapital: Math.max(0, grandTotal - netProfit),
-        netProfit,
-        paymentType: mappedPaymentType,
-        amountTendered,
-        cashCollected,
-        gcashCollected,
-        changeGiven: Number(d.change ?? 0),
-        utangAmount,
-        splitToUtang: isSplit,
-        customerName: d.customerName ? String(d.customerName) : undefined,
-        gcashRefNo: d.gcashRef ? String(d.gcashRef) : undefined,
-        dueDateOrNote: d.dueDateNote ? String(d.dueDateNote) : undefined,
-        voided: d.status === 'VOIDED',
-        voidedAt: d.voidedAt
-          ? sanitizeLocaleDateString(String(d.voidedAt))
-          : undefined,
-      };
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-  const utangPayments: UtangPaymentTransaction[] = utangSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const method: 'CASH' | 'GCASH' =
-        d.paymentMethod === 'GCASH' ? 'GCASH' : 'CASH';
-      return {
-        id: String(d.id || docSnap.id),
-        receiptNo: String(d.receiptNo || '#UTG-0001'),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        customerName: String(d.customerName || 'Customer'),
-        paymentMethod: method,
-        gcashRefNo: d.gcashRef ? String(d.gcashRef) : undefined,
-        previousBalance: Number(d.previousBalance ?? 0),
-        amountPaid: Number(d.amountPaid ?? 0),
-        remainingBalance: Number(d.remainingBalance ?? 0),
-        note: d.note ? String(d.note) : undefined,
-      };
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-  const shifts: DailyShiftRecord[] = shiftsSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      return {
-        dateKey: normalizeDayKeyString(String(d.dayKey || '')),
-        openingFloat: Number(d.openingFloat ?? 0),
-        openedAt: sanitizeLocaleDateString(String(d.openedAt || '')),
-        closedAt: d.closedAt
-          ? sanitizeLocaleDateString(String(d.closedAt))
-          : undefined,
-        actualClosingCashCounted:
-          d.status === 'CLOSED'
-            ? Number(d.closingCountedCash ?? 0)
-            : undefined,
-        closingNote: d.closingNote ? String(d.closingNote) : undefined,
-      };
-    })
-    .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
-
-  const adjustments: CashDrawerAdjustment[] = adjustmentsSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const adjType: 'CASH_IN' | 'EXPENSE_OUT' =
-        d.type === 'CASH_IN' ? 'CASH_IN' : 'EXPENSE_OUT';
-      return {
-        id: String(d.id || docSnap.id),
-        createdAt: sanitizeLocaleDateString(String(d.timestamp || '')),
-        type: adjType,
-        amount: Number(d.amount ?? 0),
-        reason: String(d.reason || 'Store adjustment'),
-      };
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-  const parkedCarts: ParkedCart[] = parkedSnap.docs
-    .map((docSnap) => {
-      const d = docSnap.data() as Record<string, unknown>;
-      const rawItems: CartItem[] = (
-        (d.items as Record<string, unknown>[]) || []
-      ).map((it) => ({
-        productId: String(it.productId || 'p_item'),
-        barcode: String(it.barcode || '0000'),
-        name: String(it.name || 'Item'),
-        category: String(it.category || 'Gifts'),
-        unitPrice: Number(it.unitPrice ?? 0),
-        originalSellingPrice: Number(
-          it.originalSellingPrice ?? it.unitPrice ?? 0
-        ),
-        capitalPrice: Number(it.capitalPrice ?? it.costPrice ?? 0),
-        quantity: Number(it.quantity ?? 1),
-        currentStock: Number(it.currentStock ?? 0),
-      }));
-      return {
-        id: String(d.id || docSnap.id),
-        label: String(d.label || 'Parked Cart'),
-        createdAt: sanitizeLocaleDateString(String(d.parkedAt || '')),
-        items: rawItems,
-        discount: Number(d.discount ?? 0),
-        customerName: d.note ? String(d.note) : undefined,
-        note: d.note ? String(d.note) : undefined,
-      };
-    })
-    .sort(
-      (a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-  return {
-    isEmpty,
-    settingsUpdatedAtMs,
-    remoteProductCount,
-    maxProductUpdatedAtMs,
-    overflowedDeltaLimit: recentProductsSnap.size >= DELTA_LIMIT,
-    settings,
-    changedProducts: Array.from(changedById.values()),
-    sales,
-    utangPayments,
-    shifts,
-    adjustments,
-    parkedCarts,
+  const runSave = async () => {
+    const catalogDelta = computeCatalogDelta(state.products, INITIAL_PRODUCTS);
+    await postToAppsScript({
+      action: 'SYNC_ALL',
+      updatedAt: new Date().toISOString(),
+      settings: state.settings,
+      productOverrides: catalogDelta.productOverrides,
+      deletedProductIds: catalogDelta.deletedProductIds,
+      sales: state.sales,
+      utangPayments: state.utangPayments,
+      shifts: state.shifts,
+      adjustments: state.adjustments,
+      parkedCarts: state.parkedCarts,
+      ...(devices ? { devices } : {}),
+    });
+    setLastSyncTime(new Date().toISOString());
   };
+
+  activeSaveChain = activeSaveChain.then(runSave, runSave);
+  return activeSaveChain;
 }
 
 /**
- * Subscribes to `pos_settings/{uid}` so any remote `saveAllToCloud` call triggers an immediate
- * callback on all other open devices within <1 second.
+ * Fetches all registered POS devices from Google Apps Script (used for Owner Confirmation Gate).
  */
-export function subscribeToCloudPulse(
-  uid: string,
-  onPulse: () => void
-): Unsubscribe {
-  const settingsRef = doc(db, 'pos_settings', uid);
-  let isInitial = true;
-  return onSnapshot(
-    settingsRef,
-    () => {
-      if (isInitial) {
-        isInitial = false;
-        return;
-      }
-      onPulse();
-    },
-    () => {
-      // ignore transient listener errors; polling & focus triggers provide fallback
-    }
-  );
-}
+export async function fetchAllDevicesFromCloud(): Promise<PosDeviceRecord[]> {
+  const url = getStoredApiUrl();
+  if (!url) return [];
 
-/**
- * Device Security Gate Cloud Operations (`/pos_devices/{deviceId}`)
- */
-function parseDeviceDoc(docSnap: { id: string; data: () => Record<string, unknown> }): PosDeviceRecord {
-  const d = docSnap.data();
-  const ts = d.updatedAt as { toDate?: () => Date } | undefined;
-  const rawStatus = String(d.status || 'PENDING');
-  const status: DeviceAccessStatus =
-    rawStatus === 'APPROVED' || rawStatus === 'REJECTED' ? rawStatus : 'PENDING';
-  return {
-    id: String(d.id || docSnap.id),
-    deviceName: String(d.deviceName || 'POS Device'),
-    userAgent: String(d.userAgent || ''),
-    status,
-    requestedAt: sanitizeLocaleDateString(String(d.requestedAt || '')),
-    approvedBy: String(d.approvedBy || ''),
-    updatedAt:
-      ts && typeof ts.toDate === 'function'
-        ? ts.toDate().toISOString()
-        : sanitizeLocaleDateString(String(d.requestedAt || '')),
-  };
-}
+  const sep = url.includes('?') ? '&' : '?';
+  const fetchUrl = `${url}${sep}action=devices&_t=${Date.now()}`;
+  const response = await fetch(fetchUrl, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    redirect: 'follow',
+  });
 
-export async function fetchAllDevicesFromCloud(uid: string): Promise<PosDeviceRecord[]> {
-  const q = query(collection(db, 'pos_devices'), where('ownerId', '==', uid));
-  const snap = await fetchDocsFresh(q);
-  return snap.docs
-    .map((d) => parseDeviceDoc({ id: d.id, data: () => d.data() as Record<string, unknown> }))
-    .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+  if (!response.ok) {
+    throw new Error(`Failed to load devices (HTTP ${response.status})`);
+  }
+
+  const result = (await response.json()) as Record<string, unknown>;
+  return normalizeRemoteDevices(result.devices);
 }
 
 export async function upsertDeviceRecordToCloud(
-  uid: string,
-  device: {
-    id: string;
-    deviceName: string;
-    userAgent: string;
-    status: DeviceAccessStatus;
-    requestedAt: string;
-    approvedBy: string;
-  }
+  device: Omit<PosDeviceRecord, 'updatedAt'>
 ): Promise<void> {
-  const safeId = sanitizeSafeId(device.id, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_devices/${docId}`;
-  const ref = doc(db, 'pos_devices', docId);
-  const editableFields = {
-    deviceName: clampString(device.deviceName, 120, 'POS Device') || 'POS Device',
+  if (!isCloudConfigured()) return;
+  const record: PosDeviceRecord = {
+    id: sanitizeSafeId(device.id, 100),
+    deviceName: clampString(device.deviceName, 120, 'POS Device'),
     userAgent: clampString(device.userAgent, 240),
-    status:
-      device.status === 'APPROVED' || device.status === 'REJECTED'
-        ? device.status
-        : ('PENDING' as const),
-    requestedAt:
-      clampString(
-        sanitizeLocaleDateString(device.requestedAt),
-        64,
-        new Date().toISOString()
-      ) || new Date().toISOString(),
+    status: device.status,
+    requestedAt: sanitizeLocaleDateString(device.requestedAt),
     approvedBy: clampString(device.approvedBy, 120),
+    updatedAt: new Date().toISOString(),
   };
+  await postToAppsScript({
+    action: 'UPSERT_DEVICE',
+    device: record,
+  });
+}
 
-  try {
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      await updateDoc(ref, {
-        ...editableFields,
-        updatedAt: serverTimestamp(),
-      });
+export async function deleteDeviceFromCloud(deviceId: string): Promise<void> {
+  if (!isCloudConfigured()) return;
+  await postToAppsScript({
+    action: 'DELETE_DEVICE',
+    deviceId: sanitizeSafeId(deviceId, 100),
+  });
+}
+
+/**
+ * Ready-to-copy Google Apps Script Backend for Four Gifts Store POS.
+ * Stores every POS collection cleanly across tabs in your own Google Sheet
+ * with zero Firestore quota limits and instant cross-device syncing.
+ */
+export const SAMPLE_GOOGLE_APPS_SCRIPT_CODE = `/**
+ * Four Gifts Store POS — Google Sheets Cloud Backend (Google Apps Script)
+ *
+ * Setup:
+ * 1. Create a new Google Sheet (e.g. "Four Gifts Store POS Cloud").
+ * 2. Open Extensions -> Apps Script.
+ * 3. Delete any default code and paste this entire script.
+ * 4. Click Deploy -> New deployment -> Select type: Web app.
+ * 5. Set "Execute as": Me, and "Who has access": Anyone.
+ * 6. Click Deploy, authorize once, and copy the Web App URL ending in /exec.
+ * 7. Paste that URL into Four Gifts Store POS -> Receipt & Store Settings -> Cloud Sync!
+ */
+
+var SHEET_NAMES = {
+  META: 'Meta',
+  SETTINGS: 'Settings',
+  PRODUCT_OVERRIDES: 'ProductOverrides',
+  DELETED_PRODUCTS: 'DeletedProducts',
+  SALES: 'Sales',
+  UTANG_PAYMENTS: 'UtangPayments',
+  SHIFTS: 'Shifts',
+  ADJUSTMENTS: 'Adjustments',
+  PARKED_CARTS: 'ParkedCarts',
+  DEVICES: 'Devices'
+};
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getOrCreateSheet(doc, name, headers) {
+  var sheet = doc.getSheetByName(name);
+  if (!sheet) {
+    sheet = doc.insertSheet(name);
+    if (headers && headers.length > 0) {
+      sheet.appendRow(headers);
+      sheet.setFrozenRows(1);
+    }
+  } else if (sheet.getLastRow() === 0 && headers && headers.length > 0) {
+    sheet.appendRow(headers);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function readJsonRecords(doc, sheetName) {
+  var sheet = doc.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+  var values = sheet.getDataRange().getValues();
+  var out = [];
+  for (var i = 1; i < values.length; i++) {
+    var raw = values[i][1];
+    if (!raw) continue;
+    try {
+      out.push(JSON.parse(String(raw)));
+    } catch (err) {
+      // skip malformed row
+    }
+  }
+  return out;
+}
+
+function readIdList(doc, sheetName) {
+  var sheet = doc.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) return [];
+  var values = sheet.getDataRange().getValues();
+  var out = [];
+  for (var i = 1; i < values.length; i++) {
+    var id = String(values[i][0] || '').trim();
+    if (id) out.push(id);
+  }
+  return out;
+}
+
+function replaceJsonSheet(doc, sheetName, records, idField) {
+  var sheet = getOrCreateSheet(doc, sheetName, ['ID', 'DataJSON', 'UpdatedAt']);
+  sheet.clearContents();
+  var now = new Date().toISOString();
+  var rows = [['ID', 'DataJSON', 'UpdatedAt']];
+  for (var i = 0; i < records.length; i++) {
+    var rec = records[i];
+    if (!rec) continue;
+    var key = String(rec[idField] || ('row_' + i));
+    rows.push([key, JSON.stringify(rec), now]);
+  }
+  sheet.getRange(1, 1, rows.length, 3).setValues(rows);
+  sheet.setFrozenRows(1);
+}
+
+function replaceIdSheet(doc, sheetName, ids) {
+  var sheet = getOrCreateSheet(doc, sheetName, ['ID', 'UpdatedAt']);
+  sheet.clearContents();
+  var now = new Date().toISOString();
+  var rows = [['ID', 'UpdatedAt']];
+  for (var i = 0; i < ids.length; i++) {
+    var id = String(ids[i] || '').trim();
+    if (id) rows.push([id, now]);
+  }
+  sheet.getRange(1, 1, rows.length, 2).setValues(rows);
+  sheet.setFrozenRows(1);
+}
+
+function upsertJsonRecords(doc, sheetName, records, idField) {
+  if (!records || records.length === 0) return;
+  var sheet = getOrCreateSheet(doc, sheetName, ['ID', 'DataJSON', 'UpdatedAt']);
+  var values = sheet.getDataRange().getValues();
+  var rowById = {};
+  for (var i = 1; i < values.length; i++) {
+    var existingId = String(values[i][0] || '');
+    if (existingId) rowById[existingId] = i + 1;
+  }
+  var now = new Date().toISOString();
+  var toAppend = [];
+  for (var j = 0; j < records.length; j++) {
+    var rec = records[j];
+    if (!rec) continue;
+    var key = String(rec[idField] || '');
+    if (!key) continue;
+    var rowData = [key, JSON.stringify(rec), now];
+    if (rowById[key]) {
+      sheet.getRange(rowById[key], 1, 1, 3).setValues([rowData]);
     } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        id: safeId,
-        ...editableFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      toAppend.push(rowData);
+    }
+  }
+  if (toAppend.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, 3).setValues(toAppend);
+  }
+}
+
+function deleteRowsByIds(doc, sheetName, ids) {
+  if (!ids || ids.length === 0) return;
+  var sheet = doc.getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  var idSet = {};
+  for (var k = 0; k < ids.length; k++) idSet[String(ids[k])] = true;
+  var values = sheet.getDataRange().getValues();
+  for (var i = values.length - 1; i >= 1; i--) {
+    var existingId = String(values[i][0] || '');
+    if (idSet[existingId]) {
+      sheet.deleteRow(i + 1);
+    }
+  }
+}
+
+function addDeletedProductIds(doc, ids) {
+  if (!ids || ids.length === 0) return;
+  var existing = readIdList(doc, SHEET_NAMES.DELETED_PRODUCTS);
+  var set = {};
+  for (var i = 0; i < existing.length; i++) set[existing[i]] = true;
+  for (var j = 0; j < ids.length; j++) {
+    var id = String(ids[j] || '').trim();
+    if (id) set[id] = true;
+  }
+  replaceIdSheet(doc, SHEET_NAMES.DELETED_PRODUCTS, Object.keys(set));
+}
+
+function removeDeletedProductIds(doc, ids) {
+  if (!ids || ids.length === 0) return;
+  deleteRowsByIds(doc, SHEET_NAMES.DELETED_PRODUCTS, ids);
+}
+
+function saveSettings(doc, settings) {
+  if (!settings) return;
+  replaceJsonSheet(doc, SHEET_NAMES.SETTINGS, [Object.assign({ id: 'store_settings' }, settings)], 'id');
+}
+
+function readSettings(doc) {
+  var rows = readJsonRecords(doc, SHEET_NAMES.SETTINGS);
+  if (rows.length === 0) return null;
+  var copy = Object.assign({}, rows[0]);
+  delete copy.id;
+  return copy;
+}
+
+function setUpdatedAt(doc, iso) {
+  var sheet = getOrCreateSheet(doc, SHEET_NAMES.META, ['Key', 'Value']);
+  sheet.clearContents();
+  sheet.getRange(1, 1, 2, 2).setValues([
+    ['Key', 'Value'],
+    ['updatedAt', iso || new Date().toISOString()]
+  ]);
+}
+
+function getUpdatedAt(doc) {
+  var sheet = doc.getSheetByName(SHEET_NAMES.META);
+  if (!sheet || sheet.getLastRow() <= 1) return null;
+  var values = sheet.getDataRange().getValues();
+  for (var i = 1; i < values.length; i++) {
+    if (String(values[i][0]) === 'updatedAt') return String(values[i][1] || '');
+  }
+  return null;
+}
+
+function doGet(e) {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(15000);
+  try {
+    var action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action) : 'load';
+    var doc = SpreadsheetApp.getActiveSpreadsheet();
+
+    if (action === 'ping') {
+      return jsonResponse({
+        status: 'success',
+        app: 'Four Gifts Store POS',
+        updatedAt: getUpdatedAt(doc),
+        timestamp: new Date().toISOString()
       });
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
 
-export async function deleteDeviceFromCloud(uid: string, deviceId: string): Promise<void> {
-  const safeId = sanitizeSafeId(deviceId, 100);
-  const docId = makeCloudDocId(uid, safeId);
-  const path = `pos_devices/${docId}`;
-  const ref = doc(db, 'pos_devices', docId);
-  try {
-    await deleteDoc(ref);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export function subscribeToDevicesInCloud(
-  uid: string,
-  onDevicesChanged: (devices: PosDeviceRecord[]) => void
-): Unsubscribe {
-  const q = query(collection(db, 'pos_devices'), where('ownerId', '==', uid));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => parseDeviceDoc({ id: d.id, data: () => d.data() as Record<string, unknown> }))
-        .sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
-      onDevicesChanged(list);
-    },
-    () => {
-      // ignore transient errors; fallback polling handles updates
+    if (action === 'devices') {
+      return jsonResponse({
+        status: 'success',
+        devices: readJsonRecords(doc, SHEET_NAMES.DEVICES)
+      });
     }
-  );
+
+    var settings = readSettings(doc);
+    var productOverrides = readJsonRecords(doc, SHEET_NAMES.PRODUCT_OVERRIDES);
+    var deletedProductIds = readIdList(doc, SHEET_NAMES.DELETED_PRODUCTS);
+    var sales = readJsonRecords(doc, SHEET_NAMES.SALES);
+    var utangPayments = readJsonRecords(doc, SHEET_NAMES.UTANG_PAYMENTS);
+    var shifts = readJsonRecords(doc, SHEET_NAMES.SHIFTS);
+    var adjustments = readJsonRecords(doc, SHEET_NAMES.ADJUSTMENTS);
+    var parkedCarts = readJsonRecords(doc, SHEET_NAMES.PARKED_CARTS);
+    var devices = readJsonRecords(doc, SHEET_NAMES.DEVICES);
+
+    var isEmpty = !settings &&
+      productOverrides.length === 0 &&
+      deletedProductIds.length === 0 &&
+      sales.length === 0 &&
+      utangPayments.length === 0 &&
+      shifts.length === 0 &&
+      adjustments.length === 0 &&
+      parkedCarts.length === 0;
+
+    return jsonResponse({
+      status: 'success',
+      isEmpty: isEmpty,
+      updatedAt: getUpdatedAt(doc),
+      settings: settings,
+      productOverrides: productOverrides,
+      deletedProductIds: deletedProductIds,
+      sales: sales,
+      utangPayments: utangPayments,
+      shifts: shifts,
+      adjustments: adjustments,
+      parkedCarts: parkedCarts,
+      devices: devices
+    });
+  } catch (error) {
+    return jsonResponse({ status: 'error', message: error.toString() });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.tryLock(20000);
+  try {
+    var body = JSON.parse(e.postData.contents || '{}');
+    var doc = SpreadsheetApp.getActiveSpreadsheet();
+    var action = String(body.action || '');
+    var nowIso = body.updatedAt || new Date().toISOString();
+
+    if (action === 'SYNC_DELTA') {
+      if (body.settings) saveSettings(doc, body.settings);
+      if (body.upsertProducts && body.upsertProducts.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.PRODUCT_OVERRIDES, body.upsertProducts, 'id');
+        removeDeletedProductIds(doc, body.upsertProducts.map(function (p) { return p.id; }));
+      }
+      if (body.deleteProductIds && body.deleteProductIds.length) {
+        deleteRowsByIds(doc, SHEET_NAMES.PRODUCT_OVERRIDES, body.deleteProductIds);
+        addDeletedProductIds(doc, body.deleteProductIds);
+      }
+      if (body.upsertSales && body.upsertSales.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.SALES, body.upsertSales, 'id');
+      }
+      if (body.deleteSaleIds && body.deleteSaleIds.length) {
+        deleteRowsByIds(doc, SHEET_NAMES.SALES, body.deleteSaleIds);
+      }
+      if (body.upsertUtangPayments && body.upsertUtangPayments.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.UTANG_PAYMENTS, body.upsertUtangPayments, 'id');
+      }
+      if (body.deleteUtangPaymentIds && body.deleteUtangPaymentIds.length) {
+        deleteRowsByIds(doc, SHEET_NAMES.UTANG_PAYMENTS, body.deleteUtangPaymentIds);
+      }
+      if (body.upsertShifts && body.upsertShifts.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.SHIFTS, body.upsertShifts, 'dateKey');
+      }
+      if (body.upsertAdjustments && body.upsertAdjustments.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.ADJUSTMENTS, body.upsertAdjustments, 'id');
+      }
+      if (body.deleteAdjustmentIds && body.deleteAdjustmentIds.length) {
+        deleteRowsByIds(doc, SHEET_NAMES.ADJUSTMENTS, body.deleteAdjustmentIds);
+      }
+      if (body.upsertParkedCarts && body.upsertParkedCarts.length) {
+        upsertJsonRecords(doc, SHEET_NAMES.PARKED_CARTS, body.upsertParkedCarts, 'id');
+      }
+      if (body.deleteParkedCartIds && body.deleteParkedCartIds.length) {
+        deleteRowsByIds(doc, SHEET_NAMES.PARKED_CARTS, body.deleteParkedCartIds);
+      }
+      setUpdatedAt(doc, nowIso);
+      return jsonResponse({ status: 'success', updatedAt: nowIso });
+    }
+
+    if (action === 'SYNC_ALL') {
+      if (body.settings) saveSettings(doc, body.settings);
+      replaceJsonSheet(doc, SHEET_NAMES.PRODUCT_OVERRIDES, body.productOverrides || [], 'id');
+      replaceIdSheet(doc, SHEET_NAMES.DELETED_PRODUCTS, body.deletedProductIds || []);
+      replaceJsonSheet(doc, SHEET_NAMES.SALES, body.sales || [], 'id');
+      replaceJsonSheet(doc, SHEET_NAMES.UTANG_PAYMENTS, body.utangPayments || [], 'id');
+      replaceJsonSheet(doc, SHEET_NAMES.SHIFTS, body.shifts || [], 'dateKey');
+      replaceJsonSheet(doc, SHEET_NAMES.ADJUSTMENTS, body.adjustments || [], 'id');
+      replaceJsonSheet(doc, SHEET_NAMES.PARKED_CARTS, body.parkedCarts || [], 'id');
+      if (body.devices) {
+        replaceJsonSheet(doc, SHEET_NAMES.DEVICES, body.devices, 'id');
+      }
+      setUpdatedAt(doc, nowIso);
+      return jsonResponse({ status: 'success', updatedAt: nowIso });
+    }
+
+    if (action === 'UPSERT_DEVICE' && body.device) {
+      upsertJsonRecords(doc, SHEET_NAMES.DEVICES, [body.device], 'id');
+      return jsonResponse({ status: 'success', message: 'Device saved' });
+    }
+
+    if (action === 'DELETE_DEVICE' && body.deviceId) {
+      deleteRowsByIds(doc, SHEET_NAMES.DEVICES, [body.deviceId]);
+      return jsonResponse({ status: 'success', message: 'Device removed' });
+    }
+
+    return jsonResponse({ status: 'error', message: 'Unknown action: ' + action });
+  } catch (error) {
+    return jsonResponse({ status: 'error', message: error.toString() });
+  } finally {
+    lock.releaseLock();
+  }
+}`;
