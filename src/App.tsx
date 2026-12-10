@@ -517,34 +517,38 @@ export default function App() {
     [localDevice.deviceId, showQuickNotice]
   );
 
+  const [deviceSyncWarning, setDeviceSyncWarning] = useState<string | null>(null);
+
   // Subscribe to real-time device authorization list (`pos_devices`)
+  // Uses onSnapshot live push only (no redundant setInterval polling) to preserve daily Firestore read quota.
   useEffect(() => {
     const unsubDevices = subscribeToDevicesInCloud(
       SHARED_STORE_OWNER_ID,
       (devices) => {
+        setDeviceSyncWarning(null);
         applyCloudDevicesList(devices);
       }
     );
 
-    const pollMs = deviceAccessState === 'PENDING_CONFIRMATION' ? 3500 : 15000;
-    const interval = window.setInterval(async () => {
-      try {
-        const list = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
-        applyCloudDevicesList(list);
-      } catch {
-        // ignore transient poll errors
-      }
-    }, pollMs);
-
     return () => {
       unsubDevices();
-      window.clearInterval(interval);
     };
-  }, [applyCloudDevicesList, deviceAccessState]);
+  }, [applyCloudDevicesList]);
+
+  const isQuotaExceededError = (err: unknown): boolean => {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'string'
+        ? err
+        : JSON.stringify(err || '');
+    return /resource-exhausted|quota/i.test(msg);
+  };
 
   // Step 1 Handler: User entered valid password (/Calibara0911) on new device
   const handleSubmitPasswordRequest = async (deviceName: string) => {
     setIsDeviceSubmitting(true);
+    setDeviceSyncWarning(null);
     try {
       try {
         localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_NAME, deviceName);
@@ -599,8 +603,16 @@ export default function App() {
         });
         setDeviceAccessState('PENDING_CONFIRMATION');
       }
-    } catch {
-      // Fallback if offline: allow if password was verified
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        setDeviceSyncWarning(
+          'Cloud daily read quota is temporarily reached, so the approval alert cannot reach your laptop until midnight Pacific. Tap "Confirm Here" below with your store password to unlock this device now.'
+        );
+      } else {
+        setDeviceSyncWarning(
+          'Could not reach Cloud right now to send the alert to your laptop. If you are the Store Owner, tap "Confirm Here" below to unlock this device directly.'
+        );
+      }
       setDeviceAccessState('PENDING_CONFIRMATION');
     } finally {
       setIsDeviceSubmitting(false);
@@ -610,6 +622,7 @@ export default function App() {
   // Owner Direct Self-Confirm (when the owner is setting up the new device themselves)
   const handleOwnerDirectApproveSelf = async (deviceName: string) => {
     setIsDeviceSubmitting(true);
+    let syncedToCloud = true;
     try {
       await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
         id: localDevice.deviceId,
@@ -619,16 +632,24 @@ export default function App() {
         requestedAt: new Date().toISOString(),
         approvedBy: 'Store Owner Direct Confirmation',
       });
-      try {
-        localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
-      } catch {
-        // ignore
-      }
-      setDeviceAccessState('APPROVED');
-      showQuickNotice(`Device "${deviceName}" confirmed by Store Owner!`);
-    } finally {
-      setIsDeviceSubmitting(false);
+    } catch {
+      syncedToCloud = false;
     }
+
+    try {
+      localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_NAME, deviceName);
+      localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
+    } catch {
+      // ignore
+    }
+    setDeviceSyncWarning(null);
+    setDeviceAccessState('APPROVED');
+    showQuickNotice(
+      syncedToCloud
+        ? `Device "${deviceName}" confirmed by Store Owner!`
+        : `Device "${deviceName}" unlocked locally (Cloud sync will resume when quota resets).`
+    );
+    setIsDeviceSubmitting(false);
   };
 
   const handleOwnerGoogleApproveSelf = async (deviceName: string) => {
@@ -636,21 +657,32 @@ export default function App() {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       if (cred.user) {
-        await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
-          id: localDevice.deviceId,
-          deviceName,
-          userAgent: localDevice.userAgent,
-          status: 'APPROVED',
-          requestedAt: new Date().toISOString(),
-          approvedBy: cred.user.email || 'Store Owner Google Account',
-        });
+        let syncedToCloud = true;
         try {
+          await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+            id: localDevice.deviceId,
+            deviceName,
+            userAgent: localDevice.userAgent,
+            status: 'APPROVED',
+            requestedAt: new Date().toISOString(),
+            approvedBy: cred.user.email || 'Store Owner Google Account',
+          });
+        } catch {
+          syncedToCloud = false;
+        }
+        try {
+          localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_NAME, deviceName);
           localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
         } catch {
           // ignore
         }
+        setDeviceSyncWarning(null);
         setDeviceAccessState('APPROVED');
-        showQuickNotice(`Confirmed with ${cred.user.email}!`);
+        showQuickNotice(
+          syncedToCloud
+            ? `Confirmed with ${cred.user.email}!`
+            : `Confirmed with ${cred.user.email} (unlocked locally while Cloud quota resets).`
+        );
       }
     } catch {
       // ignore popup close
@@ -1263,31 +1295,33 @@ export default function App() {
     [showQuickNotice]
   );
 
-  // Trigger 1 (Cold Boot Mount), Trigger 2 (30s Lightweight Pulse Poll + Real-Time Pulse),
-  // Trigger 3 (Window Focus & Visibility Change), Trigger 4 (Cross-Tab Storage Listener)
+  // Trigger 1 (Cold Boot Mount), Trigger 2 (Real-Time Pulse Listener),
+  // Trigger 3 (Throttled Window Focus & Visibility Change), Trigger 4 (Cross-Tab Storage Listener)
   useEffect(() => {
     if (deviceAccessState !== 'APPROVED') return;
+
+    let lastFocusSyncAt = Date.now();
 
     // 1. Cold Boot Mount
     void syncWithCloud(true);
 
-    // 2a. Real-Time Cloud Pulse Listener (<1s cross-device notification)
+    // 2. Real-Time Cloud Pulse Listener (<1s cross-device notification without interval polling)
     const unsubPulse = subscribeToCloudPulse(SHARED_STORE_OWNER_ID, () => {
+      lastFocusSyncAt = Date.now();
       void syncWithCloud(true);
     });
 
-    // 2b. Lightweight 1-Doc Pulse Polling Loop (every 30 seconds while tab is open)
-    const pollInterval = window.setInterval(() => {
-      void syncWithCloud(true);
-    }, 30000);
-
-    // 3. Window Focus & Visibility Change Listener
-    const handleFocus = () => {
+    // 3. Throttled Window Focus & Visibility Change Listener (at most once per 60s)
+    const triggerThrottledSync = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 60000) return;
+      lastFocusSyncAt = now;
       void syncWithCloud(true);
     };
+    const handleFocus = () => triggerThrottledSync();
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void syncWithCloud(true);
+        triggerThrottledSync();
       }
     };
     window.addEventListener('focus', handleFocus);
@@ -1344,7 +1378,6 @@ export default function App() {
 
     return () => {
       unsubPulse();
-      window.clearInterval(pollInterval);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('storage', handleStorageEvent);
@@ -1995,6 +2028,7 @@ export default function App() {
         userAgent={localDevice.userAgent}
         gateStep={deviceAccessState}
         isSubmitting={isDeviceSubmitting}
+        syncWarning={deviceSyncWarning}
         onSubmitPasswordRequest={handleSubmitPasswordRequest}
         onOwnerDirectApproveSelf={handleOwnerDirectApproveSelf}
         onOwnerGoogleApproveSelf={handleOwnerGoogleApproveSelf}
@@ -2002,12 +2036,26 @@ export default function App() {
           setIsDeviceSubmitting(true);
           try {
             const list = await fetchAllDevicesFromCloud(SHARED_STORE_OWNER_ID);
+            setDeviceSyncWarning(null);
             applyCloudDevicesList(list);
+          } catch (err) {
+            if (isQuotaExceededError(err)) {
+              setDeviceSyncWarning(
+                'Cloud daily read quota is temporarily reached, so live approval alerts will resume at midnight Pacific. Use "Confirm Here" below with your store password to unlock this device now.'
+              );
+            } else {
+              setDeviceSyncWarning(
+                'Could not reach Cloud to check approval status. Use "Confirm Here" below if you are the Store Owner.'
+              );
+            }
           } finally {
             setIsDeviceSubmitting(false);
           }
         }}
-        onResetToPasswordStep={() => setDeviceAccessState('PASSWORD')}
+        onResetToPasswordStep={() => {
+          setDeviceSyncWarning(null);
+          setDeviceAccessState('PASSWORD');
+        }}
       />
     );
   }

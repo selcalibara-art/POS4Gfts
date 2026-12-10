@@ -22,6 +22,7 @@ interface DeviceSecurityGateProps {
   userAgent: string;
   gateStep: 'PASSWORD' | 'PENDING_CONFIRMATION' | 'REJECTED';
   isSubmitting: boolean;
+  syncWarning?: string | null;
   onSubmitPasswordRequest: (deviceName: string) => Promise<void>;
   onOwnerDirectApproveSelf: (deviceName: string) => Promise<void>;
   onOwnerGoogleApproveSelf: (deviceName: string) => Promise<void>;
@@ -36,6 +37,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
   userAgent,
   gateStep,
   isSubmitting,
+  syncWarning,
   onSubmitPasswordRequest,
   onOwnerDirectApproveSelf,
   onOwnerGoogleApproveSelf,
@@ -48,6 +50,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [showOwnerOverride, setShowOwnerOverride] = useState(false);
+  const isOwnerOverrideOpen = showOwnerOverride || Boolean(syncWarning);
   const [ownerConfirmPass, setOwnerConfirmPass] = useState('');
   const [ownerOverrideError, setOwnerOverrideError] = useState<string | null>(null);
 
@@ -207,6 +210,16 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
               </p>
             </div>
 
+            {syncWarning && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs leading-4 font-semibold text-rose-800"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{syncWarning}</span>
+              </div>
+            )}
+
             <div className="p-4 rounded-xl bg-[#F6F6F4] border border-neutral-200 text-xs leading-4 space-y-2">
               <div className="flex justify-between gap-3">
                 <span className="text-neutral-500 font-medium">Device Name</span>
@@ -255,11 +268,11 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                   <span>Are you the Store Owner opening this device yourself?</span>
                 </span>
                 <span className="text-xs leading-4 underline">
-                  {showOwnerOverride ? 'Hide' : 'Confirm Here'}
+                  {isOwnerOverrideOpen ? 'Hide' : 'Confirm Here'}
                 </span>
               </button>
 
-              {showOwnerOverride && (
+              {isOwnerOverrideOpen && (
                 <div className="mt-2 p-4 rounded-xl bg-[#F6F6F4] border border-neutral-200 space-y-3">
                   <p className="text-xs leading-4 font-medium text-neutral-600">
                     If your other approved PC or phone is not nearby, confirm this device directly as the store owner:
@@ -285,7 +298,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                         value={ownerConfirmPass}
                         onChange={(e) => setOwnerConfirmPass(e.target.value)}
                         placeholder="Owner password"
-                        className="flex-1 px-3 py-2 text-xs leading-4 border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#181818] bg-white"
+                        className="flex-1 min-w-0 px-3 py-2 text-xs leading-4 border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#181818] bg-white"
                       />
                       <button
                         type="submit"
