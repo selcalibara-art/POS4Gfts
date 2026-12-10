@@ -43,7 +43,7 @@ interface TransactionsReportPageProps {
   onPrintZReading: (zData: ZReadingReportData) => void;
 }
 
-export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = ({
+export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = React.memo(({
   sales,
   utangPayments,
   shifts,
@@ -972,4 +972,4 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = ({
       )}
     </div>
   );
-};
+});

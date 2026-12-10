@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Search,
@@ -27,9 +27,81 @@ interface ProductsPageProps {
   onImportProducts?: (importedProducts: Product[]) => void;
 }
 
-const PAGE_SIZE = 50;
+const PAGE_SIZE = 25;
 
-export const ProductsPage: React.FC<ProductsPageProps> = ({
+interface ProductTableRowProps {
+  product: Product;
+  onOpenRestock: (product: Product) => void;
+  onEdit: (product: Product) => void;
+  onDelete: (productId: string) => void;
+}
+
+const ProductTableRow = React.memo<ProductTableRowProps>(
+  ({ product, onOpenRestock, onEdit, onDelete }) => {
+    const isLowStock = product.stock <= 5;
+    return (
+      <tr className="hover:bg-[#F6F6F4]/60 transition-colors">
+        <td className="py-3.5 px-4 sm:px-6 text-base leading-6 font-semibold text-[#181818]">
+          {product.name}
+        </td>
+        <td className="py-3.5 px-3 font-mono text-xs leading-4 font-medium text-neutral-600">
+          {product.barcode}
+        </td>
+        <td className="py-3.5 px-3 text-sm leading-5 font-medium text-neutral-600">
+          {product.category}
+        </td>
+        <td className="py-3.5 px-4 text-right font-mono text-base leading-6 font-semibold tabular-nums text-[#181818]">
+          {formatPHP(product.sellingPrice)}
+        </td>
+        <td className="py-3.5 px-3 text-right font-mono text-base leading-6 tabular-nums">
+          <span
+            className={
+              isLowStock
+                ? 'text-red-600 font-semibold'
+                : 'text-[#181818] font-medium'
+            }
+          >
+            {product.stock}
+            {isLowStock ? ' (Low)' : ''}
+          </span>
+        </td>
+        <td className="py-3.5 px-4 text-xs leading-4 font-normal text-neutral-500 max-w-xs truncate">
+          {product.note || '—'}
+        </td>
+        <td className="py-3.5 px-4 sm:px-6 text-right">
+          <div className="inline-flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenRestock(product)}
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs leading-4 font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap"
+            >
+              <PackagePlus className="w-4 h-4" />
+              <span>+ Restock</span>
+            </button>
+            <button
+              type="button"
+              aria-label={`Edit ${product.name}`}
+              onClick={() => onEdit(product)}
+              className="p-2 text-neutral-600 hover:text-[#181818] hover:bg-neutral-100 rounded-lg"
+            >
+              <Edit2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              aria-label={`Delete ${product.name}`}
+              onClick={() => onDelete(product.id)}
+              className="p-2 text-neutral-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+);
+
+export const ProductsPage: React.FC<ProductsPageProps> = React.memo(({
   products,
   onSaveProduct,
   onDeleteProduct,
@@ -188,7 +260,7 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
     setIsProductModalOpen(true);
   };
 
-  const loadProductIntoForm = (product: Product) => {
+  const loadProductIntoForm = useCallback((product: Product) => {
     setEditingProductId(product.id);
     setBarcode(product.barcode);
     setName(product.name);
@@ -199,7 +271,12 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
     setStockStr(String(product.stock));
     setNote(product.note || '');
     setIsProductModalOpen(true);
-  };
+  }, []);
+
+  const openRestockModal = useCallback((product: Product) => {
+    setRestockTarget(product);
+    setRestockQtyStr('12');
+  }, []);
 
   const barcodeMap = useMemo(() => {
     if (!isProductModalOpen) return null;
@@ -370,74 +447,15 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
                   </td>
                 </tr>
               ) : (
-                paginatedProducts.map((product) => {
-                  const isLowStock = product.stock <= 5;
-                  return (
-                    <tr
-                      key={product.id}
-                      className="hover:bg-[#F6F6F4]/60 transition-colors"
-                    >
-                      <td className="py-4 px-4 sm:px-6 text-base leading-6 font-semibold text-[#181818]">
-                        {product.name}
-                      </td>
-                      <td className="py-4 px-3 font-mono text-xs leading-4 font-medium text-neutral-600">
-                        {product.barcode}
-                      </td>
-                      <td className="py-4 px-3 text-sm leading-5 font-medium text-neutral-600">
-                        {product.category}
-                      </td>
-                      <td className="py-4 px-4 text-right font-mono text-base leading-6 font-semibold tabular-nums text-[#181818]">
-                        {formatPHP(product.sellingPrice)}
-                      </td>
-                      <td className="py-4 px-3 text-right font-mono text-base leading-6 tabular-nums">
-                        <span
-                          className={
-                            isLowStock
-                              ? 'text-red-600 font-semibold'
-                              : 'text-[#181818] font-medium'
-                          }
-                        >
-                          {product.stock}
-                          {isLowStock ? ' (Low)' : ''}
-                        </span>
-                      </td>
-                      <td className="py-4 px-4 text-xs leading-4 font-normal text-neutral-500 max-w-xs truncate">
-                        {product.note || '—'}
-                      </td>
-                      <td className="py-4 px-4 sm:px-6 text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRestockTarget(product);
-                              setRestockQtyStr('12');
-                            }}
-                            className="inline-flex items-center gap-1 px-3 py-2 text-xs leading-4 font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg whitespace-nowrap"
-                          >
-                            <PackagePlus className="w-4 h-4" />
-                            <span>+ Restock</span>
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Edit ${product.name}`}
-                            onClick={() => loadProductIntoForm(product)}
-                            className="p-2 text-neutral-600 hover:text-[#181818] hover:bg-neutral-100 rounded-lg"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Delete ${product.name}`}
-                            onClick={() => onDeleteProduct(product.id)}
-                            className="p-2 text-neutral-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
+                paginatedProducts.map((product) => (
+                  <ProductTableRow
+                    key={product.id}
+                    product={product}
+                    onOpenRestock={openRestockModal}
+                    onEdit={loadProductIntoForm}
+                    onDelete={onDeleteProduct}
+                  />
+                ))
               )}
             </tbody>
           </table>
@@ -760,4 +778,4 @@ export const ProductsPage: React.FC<ProductsPageProps> = ({
       )}
     </div>
   );
-};
+});

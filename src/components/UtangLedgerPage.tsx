@@ -29,7 +29,7 @@ interface UtangLedgerPageProps {
   onReprintPaymentReceipt: (payment: UtangPaymentTransaction) => void;
 }
 
-export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = ({
+export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
   customerSummaries,
   onRecordUtangPayment,
   onReprintSaleReceipt,
@@ -591,4 +591,4 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = ({
       )}
     </div>
   );
-};
+});

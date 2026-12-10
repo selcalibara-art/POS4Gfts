@@ -62,6 +62,7 @@ import {
   SHARED_STORE_OWNER_ID,
   CLOUD_STORAGE_KEYS,
   DEVICE_STORAGE_KEYS,
+  V10_CLOUD_BASELINE_UPLOADED_MS,
   FullStoreState,
   PosDeviceRecord,
   TargetedCloudDelta,
@@ -70,6 +71,7 @@ import {
   hasImportedCatalogBaseline,
   isUntouchedDefaultSimulation,
   fetchCloudPulseTimestampMs,
+  fetchIncrementalStoreDeltaFromCloud,
   syncTargetedCloudDelta,
   syncFullStoreStateToCloud,
   fetchStoreStateFromCloud,
@@ -225,9 +227,39 @@ function needsPart14To18Upgrade(list: Product[]): boolean {
   return !hasImportedCatalogBaseline(list);
 }
 
+let pendingProductsToPersist: Product[] | null = null;
+let persistProductsTimer: number | null = null;
+
+function flushPendingProductsToStorage(): void {
+  if (persistProductsTimer !== null) {
+    window.clearTimeout(persistProductsTimer);
+    persistProductsTimer = null;
+  }
+  if (pendingProductsToPersist) {
+    const toWrite = pendingProductsToPersist;
+    pendingProductsToPersist = null;
+    saveProductsToStorage(toWrite);
+  }
+}
+
+function scheduleProductsPersist(products: Product[]): void {
+  pendingProductsToPersist = products;
+  if (persistProductsTimer !== null) {
+    window.clearTimeout(persistProductsTimer);
+  }
+  persistProductsTimer = window.setTimeout(() => {
+    persistProductsTimer = null;
+    if (pendingProductsToPersist) {
+      const toWrite = pendingProductsToPersist;
+      pendingProductsToPersist = null;
+      saveProductsToStorage(toWrite);
+    }
+  }, 80);
+}
+
 function commitL1CacheSynchronously(state: FullStoreState): void {
   saveToStorage(STORAGE_KEYS.SETTINGS, state.settings);
-  saveProductsToStorage(state.products);
+  scheduleProductsPersist(state.products);
   saveToStorage(STORAGE_KEYS.SALES, state.sales);
   saveToStorage(STORAGE_KEYS.UTANG_PAYMENTS, state.utangPayments);
   saveToStorage(STORAGE_KEYS.SHIFTS, state.shifts);
@@ -245,6 +277,26 @@ function formatCurrentTimeShort(): string {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('CART');
+  const [visitedTabs, setVisitedTabs] = useState<Record<NavTab, boolean>>({
+    CART: true,
+    PRODUCTS: false,
+    UTANG: false,
+    REPORTS: false,
+  });
+
+  const handleSelectTab = useCallback((tab: NavTab) => {
+    setActiveTab(tab);
+    setVisitedTabs((prev) => (prev[tab] ? prev : { ...prev, [tab]: true }));
+  }, []);
+
+  // Flush any deferred product localStorage write before page unload
+  useEffect(() => {
+    window.addEventListener('pagehide', flushPendingProductsToStorage);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingProductsToStorage);
+      flushPendingProductsToStorage();
+    };
+  }, []);
 
   // Pre-seed the 7-day store simulation locally only as initial fallback before cloud sync
   const initialSim = useMemo(() => {
@@ -421,9 +473,16 @@ export default function App() {
   }, []);
 
   // Reconcile incoming cloud device list against this device's identity
+  const lastDevicesSigRef = useRef<string>('');
   const applyCloudDevicesList = useCallback(
     (devices: PosDeviceRecord[]) => {
-      setRegisteredDevices(devices);
+      const sig = devices
+        .map((d) => `${d.id}:${d.status}:${d.deviceName}:${d.updatedAt}`)
+        .join('|');
+      if (sig !== lastDevicesSigRef.current) {
+        lastDevicesSigRef.current = sig;
+        setRegisteredDevices(devices);
+      }
       const mine = devices.find((d) => d.id === localDevice.deviceId);
       if (!mine) return;
 
@@ -673,11 +732,11 @@ export default function App() {
       if (nextPartial.parkedCarts !== undefined)
         setParkedCarts(nextPartial.parkedCarts);
 
-      // Persist only changed L1 keys synchronously (skip re-serializing 17k products if unchanged!)
+      // Persist only changed L1 keys (defer 2MB products serialization off the interaction frame)
       if (nextPartial.settings !== undefined)
         saveToStorage(STORAGE_KEYS.SETTINGS, nextState.settings);
       if (nextPartial.products !== undefined)
-        saveProductsToStorage(nextState.products);
+        scheduleProductsPersist(nextState.products);
       if (nextPartial.sales !== undefined)
         saveToStorage(STORAGE_KEYS.SALES, nextState.sales);
       if (nextPartial.utangPayments !== undefined)
@@ -776,10 +835,10 @@ export default function App() {
   /**
    * 3. Read & Reconciliation Pipeline (syncWithCloud)
    * Implements:
-   * - 1-Doc Pulse Check (reads only pos_settings/{uid}.updatedAt so idle polls never download 17,000+ products)
-   * - Empty-Overwrite Guard & Unpushed Local Customization Guard
-   * - Guard 3 V10 Catalog Upgrade (only writes when Firestore actually needs V10 upgrade)
-   * - Deep-Equality Diffing
+   * - 1-Doc Pulse Check (reads only pos_settings/{uid}.updatedAt so idle polls never query collections)
+   * - Fast Incremental Delta Sync (downloads only small operational docs + changed products since watermark,
+   *   eliminating the 17,016-doc full-catalog download freeze on boot & cross-device updates!)
+   * - Full Pull fallback ONLY when manually triggered ("Pull from Cloud"), >400 products changed remotely, or cloud needs V10 migration.
    */
   const syncWithCloud = useCallback(
     async (silent = true, forceFullPull = false) => {
@@ -792,36 +851,213 @@ export default function App() {
       try {
         const currentLocal = latestStoreRef.current;
 
-        // Fast 1-Document Pulse Gate: skip downloading 17,000+ products if nothing changed in Cloud
-        if (!forceFullPull) {
-          let lastPulseMs = 0;
-          let cloudV10Done = false;
-          try {
-            lastPulseMs = Number(
-              localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS) || '0'
-            );
-            cloudV10Done =
-              localStorage.getItem(
-                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`
-              ) === 'done';
-          } catch {
-            lastPulseMs = 0;
-            cloudV10Done = false;
-          }
+        let lastPulseMs = 0;
+        let lastProductsSyncMs = 0;
+        let cloudV10Done = false;
+        try {
+          lastPulseMs = Number(
+            localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS) || '0'
+          );
+          lastProductsSyncMs = Number(
+            localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS) || '0'
+          );
+          cloudV10Done =
+            localStorage.getItem(
+              `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`
+            ) === 'done';
+        } catch {
+          lastPulseMs = 0;
+          lastProductsSyncMs = 0;
+          cloudV10Done = false;
+        }
 
-          if (
-            lastPulseMs > 0 &&
-            cloudV10Done &&
-            !needsPart14To18Upgrade(currentLocal.products)
-          ) {
-            const remotePulseMs = await fetchCloudPulseTimestampMs(
-              SHARED_STORE_OWNER_ID
-            );
-            if (remotePulseMs !== null && remotePulseMs === lastPulseMs) {
-              setCloudSyncState('CLOUD_SAVED');
-              setLastSavedTime(formatCurrentTimeShort());
-              return;
+        // Fast 1-Document Pulse Gate: skip all collection queries if nothing changed in Cloud
+        if (!forceFullPull && lastPulseMs > 0 && lastProductsSyncMs > 0 && cloudV10Done) {
+          const remotePulseMs = await fetchCloudPulseTimestampMs(
+            SHARED_STORE_OWNER_ID
+          );
+          if (remotePulseMs !== null && remotePulseMs === lastPulseMs) {
+            setCloudSyncState((prev) => (prev === 'CLOUD_SAVED' ? prev : 'CLOUD_SAVED'));
+            return;
+          }
+        }
+
+        // Fast Incremental Delta Sync (never downloads all 17,016 products on boot or remote pulse!)
+        if (!forceFullPull && !needsPart14To18Upgrade(currentLocal.products)) {
+          const isFirstIncrementalSync = lastProductsSyncMs <= 0;
+          const sinceMs = isFirstIncrementalSync
+            ? V10_CLOUD_BASELINE_UPLOADED_MS
+            : Math.max(0, lastProductsSyncMs - 2000);
+
+          const delta = await fetchIncrementalStoreDeltaFromCloud(
+            SHARED_STORE_OWNER_ID,
+            sinceMs,
+            isFirstIncrementalSync
+          );
+          if (isPushingRef.current) return;
+
+          // If cloud is empty or clearly missing the V10 catalog, fall through to full reconciliation/migration
+          const needsFullReconciliation =
+            delta.isEmpty ||
+            delta.remoteProductCount < 1000 ||
+            delta.overflowedDeltaLimit;
+
+          if (!needsFullReconciliation) {
+            let anyStateChanged = false;
+            let nextProducts = currentLocal.products;
+
+            if (delta.changedProducts.length > 0) {
+              const idxById = new Map<string, number>();
+              for (let i = 0; i < currentLocal.products.length; i++) {
+                idxById.set(currentLocal.products[i].id, i);
+              }
+              let clonedProducts: Product[] | null = null;
+              const addedProducts: Product[] = [];
+              const addedIdxById = new Map<string, number>();
+              for (const remoteProd of delta.changedProducts) {
+                const existingIdx = idxById.get(remoteProd.id);
+                if (existingIdx !== undefined) {
+                  const prevProd = (clonedProducts || currentLocal.products)[existingIdx];
+                  const mergedNote = remoteProd.note || prevProd.note || '';
+                  if (
+                    prevProd.barcode !== remoteProd.barcode ||
+                    prevProd.name !== remoteProd.name ||
+                    prevProd.category !== remoteProd.category ||
+                    Number(prevProd.capitalPrice) !== Number(remoteProd.capitalPrice) ||
+                    Number(prevProd.sellingPrice) !== Number(remoteProd.sellingPrice) ||
+                    Number(prevProd.stock) !== Number(remoteProd.stock) ||
+                    prevProd.note !== mergedNote
+                  ) {
+                    if (!clonedProducts) clonedProducts = [...currentLocal.products];
+                    clonedProducts[existingIdx] = { ...remoteProd, note: mergedNote };
+                  }
+                } else {
+                  const prevAddedIdx = addedIdxById.get(remoteProd.id);
+                  if (prevAddedIdx !== undefined) {
+                    addedProducts[prevAddedIdx] = remoteProd;
+                  } else {
+                    addedIdxById.set(remoteProd.id, addedProducts.length);
+                    addedProducts.push(remoteProd);
+                  }
+                }
+              }
+              if (clonedProducts || addedProducts.length > 0) {
+                const baseList = clonedProducts || currentLocal.products;
+                nextProducts =
+                  addedProducts.length > 0
+                    ? [...addedProducts.reverse(), ...baseList]
+                    : baseList;
+                anyStateChanged = true;
+              }
             }
+
+            const settingsChanged =
+              JSON.stringify(currentLocal.settings) !== JSON.stringify(delta.settings);
+            const salesChanged =
+              JSON.stringify(currentLocal.sales) !== JSON.stringify(delta.sales);
+            const utangChanged =
+              JSON.stringify(currentLocal.utangPayments) !==
+              JSON.stringify(delta.utangPayments);
+            const shiftsChanged =
+              JSON.stringify(currentLocal.shifts) !== JSON.stringify(delta.shifts);
+            const adjustmentsChanged =
+              JSON.stringify(currentLocal.adjustments) !==
+              JSON.stringify(delta.adjustments);
+            const parkedChanged =
+              JSON.stringify(currentLocal.parkedCarts) !==
+              JSON.stringify(delta.parkedCarts);
+
+            if (
+              anyStateChanged ||
+              settingsChanged ||
+              salesChanged ||
+              utangChanged ||
+              shiftsChanged ||
+              adjustmentsChanged ||
+              parkedChanged
+            ) {
+              const updatedStore: FullStoreState = {
+                settings: settingsChanged ? delta.settings : currentLocal.settings,
+                products: nextProducts,
+                sales: salesChanged ? delta.sales : currentLocal.sales,
+                utangPayments: utangChanged
+                  ? delta.utangPayments
+                  : currentLocal.utangPayments,
+                shifts: shiftsChanged ? delta.shifts : currentLocal.shifts,
+                adjustments: adjustmentsChanged
+                  ? delta.adjustments
+                  : currentLocal.adjustments,
+                parkedCarts: parkedChanged
+                  ? delta.parkedCarts
+                  : currentLocal.parkedCarts,
+              };
+              latestStoreRef.current = updatedStore;
+
+              if (settingsChanged) {
+                setSettings(updatedStore.settings);
+                saveToStorage(STORAGE_KEYS.SETTINGS, updatedStore.settings);
+              }
+              if (anyStateChanged) {
+                lastSavedProductsRef.current = updatedStore.products;
+                setProducts(updatedStore.products);
+                scheduleProductsPersist(updatedStore.products);
+              }
+              if (salesChanged) {
+                setSales(updatedStore.sales);
+                saveToStorage(STORAGE_KEYS.SALES, updatedStore.sales);
+              }
+              if (utangChanged) {
+                setUtangPayments(updatedStore.utangPayments);
+                saveToStorage(STORAGE_KEYS.UTANG_PAYMENTS, updatedStore.utangPayments);
+              }
+              if (shiftsChanged) {
+                setShifts(updatedStore.shifts);
+                saveToStorage(STORAGE_KEYS.SHIFTS, updatedStore.shifts);
+              }
+              if (adjustmentsChanged) {
+                setAdjustments(updatedStore.adjustments);
+                saveToStorage(STORAGE_KEYS.ADJUSTMENTS, updatedStore.adjustments);
+              }
+              if (parkedChanged) {
+                setParkedCarts(updatedStore.parkedCarts);
+                saveToStorage(STORAGE_KEYS.PARKED_CARTS, updatedStore.parkedCarts);
+              }
+
+              if (!isFirstIncrementalSync) {
+                showQuickNotice('Cloud updated automatically');
+              }
+            }
+
+            const nextProductWatermark = Math.max(
+              delta.maxProductUpdatedAtMs,
+              delta.settingsUpdatedAtMs || V10_CLOUD_BASELINE_UPLOADED_MS
+            );
+            try {
+              localStorage.setItem(
+                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
+                'done'
+              );
+              localStorage.setItem(
+                CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
+                String(nextProductWatermark)
+              );
+              if (delta.settingsUpdatedAtMs !== null) {
+                localStorage.setItem(
+                  CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+                  String(delta.settingsUpdatedAtMs)
+                );
+              }
+              localStorage.setItem(
+                CLOUD_STORAGE_KEYS.LAST_SYNC,
+                new Date().toISOString()
+              );
+            } catch {
+              // ignore
+            }
+
+            setCloudSyncState('CLOUD_SAVED');
+            setLastSavedTime(formatCurrentTimeShort());
+            return;
           }
         }
 
@@ -926,6 +1162,10 @@ export default function App() {
                   CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
                   String(pulseMs)
                 );
+                localStorage.setItem(
+                  CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
+                  String(pulseMs)
+                );
               }
             } catch {
               // ignore
@@ -950,6 +1190,10 @@ export default function App() {
           if (remote.settingsUpdatedAtMs !== null) {
             localStorage.setItem(
               CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+              String(remote.settingsUpdatedAtMs)
+            );
+            localStorage.setItem(
+              CLOUD_STORAGE_KEYS.LAST_PRODUCTS_SYNC_MS,
               String(remote.settingsUpdatedAtMs)
             );
           }
@@ -1105,11 +1349,11 @@ export default function App() {
     };
   }, [deviceAccessState, syncWithCloud]);
 
-  // Keep L1 localStorage synced on any state update (using compact v2 serialization for products)
+  // Keep L1 localStorage synced on any state update (deferred off interaction frame for 17k products)
   useEffect(() => {
     if (lastSavedProductsRef.current === products) return;
     lastSavedProductsRef.current = products;
-    saveProductsToStorage(products);
+    scheduleProductsPersist(products);
   }, [products]);
 
   useEffect(() => {
@@ -1183,8 +1427,8 @@ export default function App() {
     return count;
   }, [products]);
 
-  // Cart Handlers
-  const handleAddProductToCart = (product: Product) => {
+  // Cart Handlers (memoized so tab switches never re-render CartPage)
+  const handleAddProductToCart = useCallback((product: Product) => {
     setCart((prev) => {
       const existingIndex = prev.findIndex((i) => i.productId === product.id);
       if (existingIndex >= 0) {
@@ -1211,380 +1455,470 @@ export default function App() {
         },
       ];
     });
-  };
+  }, []);
 
-  const handleUpdateCartQuantity = (productId: string, newQty: number) => {
-    if (newQty <= 0) {
-      handleRemoveCartItem(productId);
-      return;
-    }
-    setCart((prev) =>
-      prev.map((item) =>
-        item.productId === productId ? { ...item, quantity: newQty } : item
-      )
-    );
-  };
-
-  const handleUpdateCartUnitPrice = (productId: string, newPrice: number) => {
-    setCart((prev) =>
-      prev.map((item) =>
-        item.productId === productId
-          ? { ...item, unitPrice: Math.max(0, newPrice) }
-          : item
-      )
-    );
-  };
-
-  const handleRemoveCartItem = (productId: string) => {
+  const handleRemoveCartItem = useCallback((productId: string) => {
     setCart((prev) => prev.filter((item) => item.productId !== productId));
-  };
+  }, []);
 
-  const handleClearCart = () => {
+  const handleUpdateCartQuantity = useCallback(
+    (productId: string, newQty: number) => {
+      if (newQty <= 0) {
+        handleRemoveCartItem(productId);
+        return;
+      }
+      setCart((prev) =>
+        prev.map((item) =>
+          item.productId === productId ? { ...item, quantity: newQty } : item
+        )
+      );
+    },
+    [handleRemoveCartItem]
+  );
+
+  const handleUpdateCartUnitPrice = useCallback(
+    (productId: string, newPrice: number) => {
+      setCart((prev) =>
+        prev.map((item) =>
+          item.productId === productId
+            ? { ...item, unitPrice: Math.max(0, newPrice) }
+            : item
+        )
+      );
+    },
+    []
+  );
+
+  const handleClearCart = useCallback(() => {
     setCart([]);
     setDiscount(0);
     setFocusBarcodeTrigger((n) => n + 1);
-  };
+  }, []);
 
-  const handleParkCurrentCart = (customerLabel?: string) => {
-    if (cart.length === 0) return;
-    const newParked: ParkedCart = {
-      id: `park-${Date.now()}`,
-      label:
-        customerLabel ||
-        `Customer #${parkedCarts.length + 1} (${new Date().toLocaleTimeString(
-          'en-PH',
-          { hour: '2-digit', minute: '2-digit' }
-        )})`,
-      createdAt: new Date().toISOString(),
-      items: cart,
-      discount,
-      customerName: customerLabel,
-    };
-    const nextParked = [...parkedCarts, newParked];
-    void saveDeltaToCloud(
-      { parkedCarts: nextParked },
-      { upsertParkedCarts: [newParked] }
-    );
-    setCart([]);
-    setDiscount(0);
-    showQuickNotice(`Parked cart "${newParked.label}". Ready for next customer.`);
-    setFocusBarcodeTrigger((n) => n + 1);
-  };
+  const cartRef = useRef(cart);
+  cartRef.current = cart;
+  const discountRef = useRef(discount);
+  discountRef.current = discount;
+  const customerSummariesRef = useRef(customerSummaries);
+  customerSummariesRef.current = customerSummaries;
 
-  const handleResumeParkedCart = (parkedId: string) => {
-    const target = parkedCarts.find((p) => p.id === parkedId);
-    if (!target) return;
-    setCart(target.items);
-    setDiscount(target.discount);
-    const nextParked = parkedCarts.filter((p) => p.id !== parkedId);
-    void saveDeltaToCloud(
-      { parkedCarts: nextParked },
-      { deleteParkedCartIds: [parkedId] }
-    );
-    showQuickNotice(`Resumed parked cart "${target.label}".`);
-  };
+  const handleParkCurrentCart = useCallback(
+    (customerLabel?: string) => {
+      const currentCart = cartRef.current;
+      if (currentCart.length === 0) return;
+      const currentParked = latestStoreRef.current.parkedCarts;
+      const newParked: ParkedCart = {
+        id: `park-${Date.now()}`,
+        label:
+          customerLabel ||
+          `Customer #${currentParked.length + 1} (${new Date().toLocaleTimeString(
+            'en-PH',
+            { hour: '2-digit', minute: '2-digit' }
+          )})`,
+        createdAt: new Date().toISOString(),
+        items: currentCart,
+        discount: discountRef.current,
+        customerName: customerLabel,
+      };
+      const nextParked = [...currentParked, newParked];
+      void saveDeltaToCloud(
+        { parkedCarts: nextParked },
+        { upsertParkedCarts: [newParked] }
+      );
+      setCart([]);
+      setDiscount(0);
+      showQuickNotice(`Parked cart "${newParked.label}". Ready for next customer.`);
+      setFocusBarcodeTrigger((n) => n + 1);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
 
-  const handleDeleteParkedCart = (parkedId: string) => {
-    const nextParked = parkedCarts.filter((p) => p.id !== parkedId);
-    void saveDeltaToCloud(
-      { parkedCarts: nextParked },
-      { deleteParkedCartIds: [parkedId] }
-    );
-  };
+  const handleResumeParkedCart = useCallback(
+    (parkedId: string) => {
+      const currentParked = latestStoreRef.current.parkedCarts;
+      const target = currentParked.find((p) => p.id === parkedId);
+      if (!target) return;
+      setCart(target.items);
+      setDiscount(target.discount);
+      const nextParked = currentParked.filter((p) => p.id !== parkedId);
+      void saveDeltaToCloud(
+        { parkedCarts: nextParked },
+        { deleteParkedCartIds: [parkedId] }
+      );
+      showQuickNotice(`Resumed parked cart "${target.label}".`);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
+
+  const handleDeleteParkedCart = useCallback(
+    (parkedId: string) => {
+      const nextParked = latestStoreRef.current.parkedCarts.filter(
+        (p) => p.id !== parkedId
+      );
+      void saveDeltaToCloud(
+        { parkedCarts: nextParked },
+        { deleteParkedCartIds: [parkedId] }
+      );
+    },
+    [saveDeltaToCloud]
+  );
 
   // Complete Sale & Deduct Stock (Write-Through: 0ms L1 + Immediate L2 Push)
-  const handleCompleteSale = (payload: {
-    paymentType: PaymentType;
-    amountTendered: number;
-    splitRemainderToUtang: boolean;
-    customerName: string;
-    gcashRefNo: string;
-    dueDateOrNote: string;
-  }) => {
-    if (cart.length === 0) return;
-    const totals = calculateCartTotals(cart, discount);
-    const settlement = computeCheckoutSettlement({
-      grandTotal: totals.grandTotal,
-      paymentType: payload.paymentType,
-      amountPaidInput: payload.amountTendered,
-      splitRemainderToUtang: payload.splitRemainderToUtang,
-      customerName: payload.customerName,
-    });
+  const handleCompleteSale = useCallback(
+    (payload: {
+      paymentType: PaymentType;
+      amountTendered: number;
+      splitRemainderToUtang: boolean;
+      customerName: string;
+      gcashRefNo: string;
+      dueDateOrNote: string;
+    }) => {
+      const currentCart = cartRef.current;
+      if (currentCart.length === 0) return;
+      const store = latestStoreRef.current;
+      const totals = calculateCartTotals(currentCart, discountRef.current);
+      const settlement = computeCheckoutSettlement({
+        grandTotal: totals.grandTotal,
+        paymentType: payload.paymentType,
+        amountPaidInput: payload.amountTendered,
+        splitRemainderToUtang: payload.splitRemainderToUtang,
+        customerName: payload.customerName,
+      });
 
-    if (!settlement.canCompleteSale) return;
+      if (!settlement.canCompleteSale) return;
 
-    const receiptNo = generateReceiptNumber(sales.length + 1, new Date());
+      const receiptNo = generateReceiptNumber(store.sales.length + 1, new Date());
 
-    let cumulativeUtangAfterSale: number | undefined;
-    if (settlement.utangBalanceAdded > 0 && payload.customerName.trim()) {
-      const norm = normalizeCustomerName(payload.customerName);
-      const existingCustomer = customerSummaries.find(
-        (c) => c.normalizedName === norm
-      );
-      const prevDebt = existingCustomer ? existingCustomer.currentBalance : 0;
-      cumulativeUtangAfterSale = roundCurrency(
-        prevDebt + settlement.utangBalanceAdded
-      );
-    }
-
-    const newSale: SaleTransaction = {
-      id: `sale-${Date.now()}`,
-      receiptNo,
-      createdAt: new Date().toISOString(),
-      items: cart,
-      totalItems: totals.totalItems,
-      subtotal: totals.subtotal,
-      discount: totals.discountApplied,
-      grandTotal: totals.grandTotal,
-      totalCapital: totals.totalCapital,
-      netProfit: totals.netProfit,
-      paymentType: payload.paymentType,
-      amountTendered: settlement.amountTendered,
-      cashCollected: settlement.cashCollected,
-      gcashCollected: settlement.gcashCollected,
-      changeGiven: settlement.changeGiven,
-      utangAmount: settlement.utangBalanceAdded,
-      splitToUtang: payload.splitRemainderToUtang,
-      customerName: payload.customerName || undefined,
-      gcashRefNo: payload.gcashRefNo || undefined,
-      dueDateOrNote: payload.dueDateOrNote || undefined,
-      customerCumulativeUtangAfterSale: cumulativeUtangAfterSale,
-      voided: false,
-    };
-
-    const updatedProductsForCloud: Product[] = [];
-    const soldById = new Map(cart.map((c) => [c.productId, c.quantity]));
-    const nowIso = new Date().toISOString();
-    const nextProducts = products.map((prod) => {
-      const soldQty = soldById.get(prod.id);
-      if (!soldQty) return prod;
-      const updatedProd: Product = {
-        ...prod,
-        stock: prod.stock - soldQty,
-        updatedAt: nowIso,
-      };
-      updatedProductsForCloud.push(updatedProd);
-      return updatedProd;
-    });
-
-    const nextSales = [newSale, ...sales];
-    void saveDeltaToCloud(
-      {
-        products: nextProducts,
-        sales: nextSales,
-      },
-      {
-        upsertProducts: updatedProductsForCloud,
-        upsertSales: [newSale],
+      let cumulativeUtangAfterSale: number | undefined;
+      if (settlement.utangBalanceAdded > 0 && payload.customerName.trim()) {
+        const norm = normalizeCustomerName(payload.customerName);
+        const existingCustomer = customerSummariesRef.current.find(
+          (c) => c.normalizedName === norm
+        );
+        const prevDebt = existingCustomer ? existingCustomer.currentBalance : 0;
+        cumulativeUtangAfterSale = roundCurrency(
+          prevDebt + settlement.utangBalanceAdded
+        );
       }
-    );
 
-    setCart([]);
-    setDiscount(0);
-    setActiveReceipt({ kind: 'SALE', sale: newSale });
-
-    if (settings.autoPrint) {
-      setTimeout(() => {
-        window.print();
-      }, 120);
-    }
-  };
-
-  // Inventory Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
-  const handleSaveProduct = (savedProduct: Product) => {
-    const exists = products.some((p) => p.id === savedProduct.id);
-    const nextProducts = exists
-      ? products.map((p) => (p.id === savedProduct.id ? savedProduct : p))
-      : [savedProduct, ...products];
-
-    setCart((prev) =>
-      prev.map((item) =>
-        item.productId === savedProduct.id
-          ? {
-              ...item,
-              name: savedProduct.name,
-              barcode: savedProduct.barcode,
-              category: savedProduct.category,
-              capitalPrice: savedProduct.capitalPrice,
-              currentStock: savedProduct.stock,
-            }
-          : item
-      )
-    );
-
-    void saveDeltaToCloud(
-      { products: nextProducts },
-      { upsertProducts: [savedProduct] }
-    );
-    showQuickNotice(`Auto-saved product "${savedProduct.name}" to Cloud.`);
-  };
-
-  const handleDeleteProduct = (productId: string) => {
-    const nextProducts = products.filter((p) => p.id !== productId);
-    setCart((prev) => prev.filter((i) => i.productId !== productId));
-    void saveDeltaToCloud(
-      { products: nextProducts },
-      { deleteProductIds: [productId] }
-    );
-    showQuickNotice('Deleted product and updated Cloud Store.');
-  };
-
-  const handleRestockProduct = (productId: string, addQty: number) => {
-    let updatedProduct: Product | null = null;
-    const nextProducts = products.map((p) => {
-      if (p.id !== productId) return p;
-      updatedProduct = {
-        ...p,
-        stock: p.stock + addQty,
-        updatedAt: new Date().toISOString(),
+      const newSale: SaleTransaction = {
+        id: `sale-${Date.now()}`,
+        receiptNo,
+        createdAt: new Date().toISOString(),
+        items: currentCart,
+        totalItems: totals.totalItems,
+        subtotal: totals.subtotal,
+        discount: totals.discountApplied,
+        grandTotal: totals.grandTotal,
+        totalCapital: totals.totalCapital,
+        netProfit: totals.netProfit,
+        paymentType: payload.paymentType,
+        amountTendered: settlement.amountTendered,
+        cashCollected: settlement.cashCollected,
+        gcashCollected: settlement.gcashCollected,
+        changeGiven: settlement.changeGiven,
+        utangAmount: settlement.utangBalanceAdded,
+        splitToUtang: payload.splitRemainderToUtang,
+        customerName: payload.customerName || undefined,
+        gcashRefNo: payload.gcashRefNo || undefined,
+        dueDateOrNote: payload.dueDateOrNote || undefined,
+        customerCumulativeUtangAfterSale: cumulativeUtangAfterSale,
+        voided: false,
       };
-      return updatedProduct;
-    });
-    void saveDeltaToCloud(
-      { products: nextProducts },
-      { upsertProducts: updatedProduct ? [updatedProduct] : [] }
-    );
-    showQuickNotice(`Added +${addQty} stock (auto-saved to Cloud).`);
-  };
 
-  const handleImportProducts = (importedProducts: Product[]) => {
-    if (importedProducts.length === 0) return;
-    const nextProducts = mergeStoreCatalogWithImports(products, importedProducts);
-    const addedCount = nextProducts.length - products.length;
-    if (addedCount <= 0) {
-      showQuickNotice('All items in that CSV are already in inventory.');
-      return;
-    }
-    void saveAllToCloud({ products: nextProducts });
-    showQuickNotice(`Imported ${addedCount} new products and synced to Cloud.`);
-  };
+      const updatedProductsForCloud: Product[] = [];
+      const soldById = new Map(currentCart.map((c) => [c.productId, c.quantity]));
+      const nowIso = new Date().toISOString();
+      const nextProducts = store.products.map((prod) => {
+        const soldQty = soldById.get(prod.id);
+        if (!soldQty) return prod;
+        const updatedProd: Product = {
+          ...prod,
+          stock: prod.stock - soldQty,
+          updatedAt: nowIso,
+        };
+        updatedProductsForCloud.push(updatedProd);
+        return updatedProd;
+      });
+
+      const nextSales = [newSale, ...store.sales];
+      void saveDeltaToCloud(
+        {
+          products: nextProducts,
+          sales: nextSales,
+        },
+        {
+          upsertProducts: updatedProductsForCloud,
+          upsertSales: [newSale],
+        }
+      );
+
+      setCart([]);
+      setDiscount(0);
+      setActiveReceipt({ kind: 'SALE', sale: newSale });
+
+      if (store.settings.autoPrint) {
+        setTimeout(() => {
+          window.print();
+        }, 120);
+      }
+    },
+    [saveDeltaToCloud]
+  );
+
+  // Inventory Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push, memoized for React.memo)
+  const handleSaveProduct = useCallback(
+    (savedProduct: Product) => {
+      const currentProducts = latestStoreRef.current.products;
+      const exists = currentProducts.some((p) => p.id === savedProduct.id);
+      const nextProducts = exists
+        ? currentProducts.map((p) => (p.id === savedProduct.id ? savedProduct : p))
+        : [savedProduct, ...currentProducts];
+
+      setCart((prev) =>
+        prev.map((item) =>
+          item.productId === savedProduct.id
+            ? {
+                ...item,
+                name: savedProduct.name,
+                barcode: savedProduct.barcode,
+                category: savedProduct.category,
+                capitalPrice: savedProduct.capitalPrice,
+                currentStock: savedProduct.stock,
+              }
+            : item
+        )
+      );
+
+      void saveDeltaToCloud(
+        { products: nextProducts },
+        { upsertProducts: [savedProduct] }
+      );
+      showQuickNotice(`Auto-saved product "${savedProduct.name}" to Cloud.`);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
+
+  const handleDeleteProduct = useCallback(
+    (productId: string) => {
+      const nextProducts = latestStoreRef.current.products.filter(
+        (p) => p.id !== productId
+      );
+      setCart((prev) => prev.filter((i) => i.productId !== productId));
+      void saveDeltaToCloud(
+        { products: nextProducts },
+        { deleteProductIds: [productId] }
+      );
+      showQuickNotice('Deleted product and updated Cloud Store.');
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
+
+  const handleRestockProduct = useCallback(
+    (productId: string, addQty: number) => {
+      let updatedProduct: Product | null = null;
+      const nextProducts = latestStoreRef.current.products.map((p) => {
+        if (p.id !== productId) return p;
+        updatedProduct = {
+          ...p,
+          stock: p.stock + addQty,
+          updatedAt: new Date().toISOString(),
+        };
+        return updatedProduct;
+      });
+      void saveDeltaToCloud(
+        { products: nextProducts },
+        { upsertProducts: updatedProduct ? [updatedProduct] : [] }
+      );
+      showQuickNotice(`Added +${addQty} stock (auto-saved to Cloud).`);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
+
+  const handleImportProducts = useCallback(
+    (importedProducts: Product[]) => {
+      if (importedProducts.length === 0) return;
+      const currentProducts = latestStoreRef.current.products;
+      const nextProducts = mergeStoreCatalogWithImports(
+        currentProducts,
+        importedProducts
+      );
+      const addedCount = nextProducts.length - currentProducts.length;
+      if (addedCount <= 0) {
+        showQuickNotice('All items in that CSV are already in inventory.');
+        return;
+      }
+      void saveAllToCloud({ products: nextProducts });
+      showQuickNotice(`Imported ${addedCount} new products and synced to Cloud.`);
+    },
+    [saveAllToCloud, showQuickNotice]
+  );
 
   // Utang Payment Handler (Write-Through: 0ms L1 + Immediate L2 Push)
-  const handleRecordUtangPayment = (payload: {
-    customerName: string;
-    previousBalance: number;
-    amountPaid: number;
-    paymentMethod: 'CASH' | 'GCASH';
-    gcashRefNo?: string;
-    note?: string;
-  }) => {
-    const remainingBalance = roundCurrency(
-      Math.max(0, payload.previousBalance - payload.amountPaid)
-    );
-    const year = new Date().getFullYear();
-    const seq = String(utangPayments.length + 1).padStart(4, '0');
-    const newPayment: UtangPaymentTransaction = {
-      id: `utgpay-${Date.now()}`,
-      receiptNo: `#UTG-${year}-${seq}`,
-      createdAt: new Date().toISOString(),
-      customerName: payload.customerName,
-      paymentMethod: payload.paymentMethod,
-      gcashRefNo: payload.gcashRefNo,
-      previousBalance: payload.previousBalance,
-      amountPaid: payload.amountPaid,
-      remainingBalance,
-      note: payload.note,
-    };
+  const handleRecordUtangPayment = useCallback(
+    (payload: {
+      customerName: string;
+      previousBalance: number;
+      amountPaid: number;
+      paymentMethod: 'CASH' | 'GCASH';
+      gcashRefNo?: string;
+      note?: string;
+    }) => {
+      const store = latestStoreRef.current;
+      const remainingBalance = roundCurrency(
+        Math.max(0, payload.previousBalance - payload.amountPaid)
+      );
+      const year = new Date().getFullYear();
+      const seq = String(store.utangPayments.length + 1).padStart(4, '0');
+      const newPayment: UtangPaymentTransaction = {
+        id: `utgpay-${Date.now()}`,
+        receiptNo: `#UTG-${year}-${seq}`,
+        createdAt: new Date().toISOString(),
+        customerName: payload.customerName,
+        paymentMethod: payload.paymentMethod,
+        gcashRefNo: payload.gcashRefNo,
+        previousBalance: payload.previousBalance,
+        amountPaid: payload.amountPaid,
+        remainingBalance,
+        note: payload.note,
+      };
 
-    const nextUtangPayments = [newPayment, ...utangPayments];
-    void saveDeltaToCloud(
-      { utangPayments: nextUtangPayments },
-      { upsertUtangPayments: [newPayment] }
-    );
-    setActiveReceipt({ kind: 'UTANG_PAYMENT', payment: newPayment });
+      const nextUtangPayments = [newPayment, ...store.utangPayments];
+      void saveDeltaToCloud(
+        { utangPayments: nextUtangPayments },
+        { upsertUtangPayments: [newPayment] }
+      );
+      setActiveReceipt({ kind: 'UTANG_PAYMENT', payment: newPayment });
 
-    if (settings.autoPrint) {
-      setTimeout(() => {
-        window.print();
-      }, 120);
-    }
-  };
+      if (store.settings.autoPrint) {
+        setTimeout(() => {
+          window.print();
+        }, 120);
+      }
+    },
+    [saveDeltaToCloud]
+  );
 
   // Shift & Cash Drawer Adjustment Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
-  const handleUpdateShiftRecord = (record: DailyShiftRecord) => {
-    const exists = shifts.some((s) => s.dateKey === record.dateKey);
-    const nextShifts = exists
-      ? shifts.map((s) => (s.dateKey === record.dateKey ? record : s))
-      : [...shifts, record];
+  const handleUpdateShiftRecord = useCallback(
+    (record: DailyShiftRecord) => {
+      const currentShifts = latestStoreRef.current.shifts;
+      const exists = currentShifts.some((s) => s.dateKey === record.dateKey);
+      const nextShifts = exists
+        ? currentShifts.map((s) => (s.dateKey === record.dateKey ? record : s))
+        : [...currentShifts, record];
 
-    void saveDeltaToCloud({ shifts: nextShifts }, { upsertShifts: [record] });
-    showQuickNotice(`Auto-saved shift cash drawer record for ${record.dateKey}.`);
-  };
+      void saveDeltaToCloud({ shifts: nextShifts }, { upsertShifts: [record] });
+      showQuickNotice(`Auto-saved shift cash drawer record for ${record.dateKey}.`);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
 
-  const handleAddCashAdjustment = (adj: Omit<CashDrawerAdjustment, 'id'>) => {
-    const newAdj: CashDrawerAdjustment = {
-      ...adj,
-      id: `adj-${Date.now()}`,
-    };
-    const nextAdjustments = [newAdj, ...adjustments];
-    void saveDeltaToCloud(
-      { adjustments: nextAdjustments },
-      { upsertAdjustments: [newAdj] }
-    );
-    showQuickNotice(`Auto-saved drawer entry: ${adj.reason}`);
-  };
+  const handleAddCashAdjustment = useCallback(
+    (adj: Omit<CashDrawerAdjustment, 'id'>) => {
+      const newAdj: CashDrawerAdjustment = {
+        ...adj,
+        id: `adj-${Date.now()}`,
+      };
+      const nextAdjustments = [newAdj, ...latestStoreRef.current.adjustments];
+      void saveDeltaToCloud(
+        { adjustments: nextAdjustments },
+        { upsertAdjustments: [newAdj] }
+      );
+      showQuickNotice(`Auto-saved drawer entry: ${adj.reason}`);
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
 
-  const handleDeleteCashAdjustment = (adjId: string) => {
-    const nextAdjustments = adjustments.filter((a) => a.id !== adjId);
-    void saveDeltaToCloud(
-      { adjustments: nextAdjustments },
-      { deleteAdjustmentIds: [adjId] }
-    );
-  };
+  const handleDeleteCashAdjustment = useCallback(
+    (adjId: string) => {
+      const nextAdjustments = latestStoreRef.current.adjustments.filter(
+        (a) => a.id !== adjId
+      );
+      void saveDeltaToCloud(
+        { adjustments: nextAdjustments },
+        { deleteAdjustmentIds: [adjId] }
+      );
+    },
+    [saveDeltaToCloud]
+  );
 
-  const handlePrintZReading = (zReport: ZReadingReportData) => {
+  const handlePrintZReading = useCallback((zReport: ZReadingReportData) => {
     setActiveReceipt({ kind: 'Z_READING', zReport });
-    if (settings.autoPrint) {
+    if (latestStoreRef.current.settings.autoPrint) {
       setTimeout(() => {
         window.print();
       }, 120);
     }
-  };
+  }, []);
 
   // Void Sale & Restore Stock Handler (Write-Through: 0ms L1 + Fast Targeted L2 Push)
-  const handleVoidSale = (saleId: string) => {
-    const targetSale = sales.find((s) => s.id === saleId);
-    if (!targetSale || targetSale.voided) return;
+  const handleVoidSale = useCallback(
+    (saleId: string) => {
+      const store = latestStoreRef.current;
+      const targetSale = store.sales.find((s) => s.id === saleId);
+      if (!targetSale || targetSale.voided) return;
 
-    const restoredProductsForCloud: Product[] = [];
-    const saleQtyById = new Map(
-      targetSale.items.map((i) => [i.productId, i.quantity])
-    );
-    const nowIso = new Date().toISOString();
-    const nextProducts = products.map((prod) => {
-      const restoreQty = saleQtyById.get(prod.id);
-      if (!restoreQty) return prod;
-      const updatedProd: Product = {
-        ...prod,
-        stock: prod.stock + restoreQty,
-        updatedAt: nowIso,
+      const restoredProductsForCloud: Product[] = [];
+      const saleQtyById = new Map(
+        targetSale.items.map((i) => [i.productId, i.quantity])
+      );
+      const nowIso = new Date().toISOString();
+      const nextProducts = store.products.map((prod) => {
+        const restoreQty = saleQtyById.get(prod.id);
+        if (!restoreQty) return prod;
+        const updatedProd: Product = {
+          ...prod,
+          stock: prod.stock + restoreQty,
+          updatedAt: nowIso,
+        };
+        restoredProductsForCloud.push(updatedProd);
+        return updatedProd;
+      });
+
+      const voidedSale: SaleTransaction = {
+        ...targetSale,
+        voided: true,
+        voidedAt: nowIso,
       };
-      restoredProductsForCloud.push(updatedProd);
-      return updatedProd;
-    });
 
-    const voidedSale: SaleTransaction = {
-      ...targetSale,
-      voided: true,
-      voidedAt: nowIso,
-    };
+      const nextSales = store.sales.map((s) => (s.id === saleId ? voidedSale : s));
+      void saveDeltaToCloud(
+        {
+          products: nextProducts,
+          sales: nextSales,
+        },
+        {
+          upsertProducts: restoredProductsForCloud,
+          upsertSales: [voidedSale],
+        }
+      );
 
-    const nextSales = sales.map((s) => (s.id === saleId ? voidedSale : s));
-    void saveDeltaToCloud(
-      {
-        products: nextProducts,
-        sales: nextSales,
-      },
-      {
-        upsertProducts: restoredProductsForCloud,
-        upsertSales: [voidedSale],
-      }
-    );
+      showQuickNotice(
+        `Voided sale ${targetSale.receiptNo} and restored ${targetSale.totalItems} items back to inventory.`
+      );
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
 
-    showQuickNotice(
-      `Voided sale ${targetSale.receiptNo} and restored ${targetSale.totalItems} items back to inventory.`
-    );
-  };
+  const handleToggleAutoPrint = useCallback(
+    (checked: boolean) => {
+      const next = { ...latestStoreRef.current.settings, autoPrint: checked };
+      void saveDeltaToCloud({ settings: next }, {});
+    },
+    [saveDeltaToCloud]
+  );
+
+  const handleReprintSaleReceipt = useCallback((sale: SaleTransaction) => {
+    setActiveReceipt({ kind: 'SALE', sale });
+  }, []);
+
+  const handleReprintPaymentReceipt = useCallback(
+    (payment: UtangPaymentTransaction) => {
+      setActiveReceipt({ kind: 'UTANG_PAYMENT', payment });
+    },
+    []
+  );
 
   const pendingOtherDevices = useMemo(
     () =>
@@ -1657,7 +1991,7 @@ export default function App() {
           href="#cart"
           onClick={(e) => {
             e.preventDefault();
-            setActiveTab('CART');
+            handleSelectTab('CART');
           }}
           className="text-xl leading-7 font-semibold tracking-tight text-[#181818] whitespace-nowrap shrink-0"
         >
@@ -1672,7 +2006,7 @@ export default function App() {
           <button
             type="button"
             aria-current={activeTab === 'CART' ? 'page' : undefined}
-            onClick={() => setActiveTab('CART')}
+            onClick={() => handleSelectTab('CART')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 whitespace-nowrap shrink-0 ${
               activeTab === 'CART'
                 ? 'border-[#181818] text-[#181818] font-semibold'
@@ -1688,7 +2022,7 @@ export default function App() {
           <button
             type="button"
             aria-current={activeTab === 'PRODUCTS' ? 'page' : undefined}
-            onClick={() => setActiveTab('PRODUCTS')}
+            onClick={() => handleSelectTab('PRODUCTS')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 whitespace-nowrap shrink-0 ${
               activeTab === 'PRODUCTS'
                 ? 'border-[#181818] text-[#181818] font-semibold'
@@ -1705,7 +2039,7 @@ export default function App() {
           <button
             type="button"
             aria-current={activeTab === 'UTANG' ? 'page' : undefined}
-            onClick={() => setActiveTab('UTANG')}
+            onClick={() => handleSelectTab('UTANG')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 whitespace-nowrap shrink-0 ${
               activeTab === 'UTANG'
                 ? 'border-[#181818] text-[#181818] font-semibold'
@@ -1722,7 +2056,7 @@ export default function App() {
           <button
             type="button"
             aria-current={activeTab === 'REPORTS' ? 'page' : undefined}
-            onClick={() => setActiveTab('REPORTS')}
+            onClick={() => handleSelectTab('REPORTS')}
             className={`inline-flex items-center gap-2 py-2 border-b-2 whitespace-nowrap shrink-0 ${
               activeTab === 'REPORTS'
                 ? 'border-[#181818] text-[#181818] font-semibold'
@@ -1747,75 +2081,75 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Viewport */}
+      {/* Main Content Viewport — keep visited tabs mounted (hidden when inactive) for instant <5ms switching */}
       <main
         id="main-pos-workspace"
         className="no-print flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6"
       >
-        {activeTab === 'CART' && (
-          <CartPage
-            products={products}
-            cart={cart}
-            discount={discount}
-            parkedCarts={parkedCarts}
-            customerSummaries={customerSummaries}
-            autoPrint={settings.autoPrint}
-            onToggleAutoPrint={(checked) => {
-              const next = { ...settings, autoPrint: checked };
-              void saveDeltaToCloud({ settings: next }, {});
-            }}
-            onAddProductToCart={handleAddProductToCart}
-            onUpdateCartQuantity={handleUpdateCartQuantity}
-            onUpdateCartUnitPrice={handleUpdateCartUnitPrice}
-            onRemoveCartItem={handleRemoveCartItem}
-            onUpdateDiscount={setDiscount}
-            onClearCart={handleClearCart}
-            onParkCurrentCart={handleParkCurrentCart}
-            onResumeParkedCart={handleResumeParkedCart}
-            onDeleteParkedCart={handleDeleteParkedCart}
-            onCompleteSale={handleCompleteSale}
-            focusTrigger={focusBarcodeTrigger}
-          />
+        {visitedTabs.CART && (
+          <div className={activeTab === 'CART' ? '' : 'hidden'} aria-hidden={activeTab !== 'CART'}>
+            <CartPage
+              products={products}
+              cart={cart}
+              discount={discount}
+              parkedCarts={parkedCarts}
+              customerSummaries={customerSummaries}
+              autoPrint={settings.autoPrint}
+              onToggleAutoPrint={handleToggleAutoPrint}
+              onAddProductToCart={handleAddProductToCart}
+              onUpdateCartQuantity={handleUpdateCartQuantity}
+              onUpdateCartUnitPrice={handleUpdateCartUnitPrice}
+              onRemoveCartItem={handleRemoveCartItem}
+              onUpdateDiscount={setDiscount}
+              onClearCart={handleClearCart}
+              onParkCurrentCart={handleParkCurrentCart}
+              onResumeParkedCart={handleResumeParkedCart}
+              onDeleteParkedCart={handleDeleteParkedCart}
+              onCompleteSale={handleCompleteSale}
+              focusTrigger={focusBarcodeTrigger}
+              isActive={activeTab === 'CART'}
+            />
+          </div>
         )}
 
-        {activeTab === 'PRODUCTS' && (
-          <ProductsPage
-            products={products}
-            onSaveProduct={handleSaveProduct}
-            onDeleteProduct={handleDeleteProduct}
-            onRestockProduct={handleRestockProduct}
-            onImportProducts={handleImportProducts}
-          />
+        {visitedTabs.PRODUCTS && (
+          <div className={activeTab === 'PRODUCTS' ? '' : 'hidden'} aria-hidden={activeTab !== 'PRODUCTS'}>
+            <ProductsPage
+              products={products}
+              onSaveProduct={handleSaveProduct}
+              onDeleteProduct={handleDeleteProduct}
+              onRestockProduct={handleRestockProduct}
+              onImportProducts={handleImportProducts}
+            />
+          </div>
         )}
 
-        {activeTab === 'UTANG' && (
-          <UtangLedgerPage
-            customerSummaries={customerSummaries}
-            onRecordUtangPayment={handleRecordUtangPayment}
-            onReprintSaleReceipt={(sale) =>
-              setActiveReceipt({ kind: 'SALE', sale })
-            }
-            onReprintPaymentReceipt={(payment) =>
-              setActiveReceipt({ kind: 'UTANG_PAYMENT', payment })
-            }
-          />
+        {visitedTabs.UTANG && (
+          <div className={activeTab === 'UTANG' ? '' : 'hidden'} aria-hidden={activeTab !== 'UTANG'}>
+            <UtangLedgerPage
+              customerSummaries={customerSummaries}
+              onRecordUtangPayment={handleRecordUtangPayment}
+              onReprintSaleReceipt={handleReprintSaleReceipt}
+              onReprintPaymentReceipt={handleReprintPaymentReceipt}
+            />
+          </div>
         )}
 
-        {activeTab === 'REPORTS' && (
-          <TransactionsReportPage
-            sales={sales}
-            utangPayments={utangPayments}
-            shifts={shifts}
-            adjustments={adjustments}
-            onReprintSaleReceipt={(sale) =>
-              setActiveReceipt({ kind: 'SALE', sale })
-            }
-            onVoidSale={handleVoidSale}
-            onUpdateShiftRecord={handleUpdateShiftRecord}
-            onAddCashAdjustment={handleAddCashAdjustment}
-            onDeleteCashAdjustment={handleDeleteCashAdjustment}
-            onPrintZReading={handlePrintZReading}
-          />
+        {visitedTabs.REPORTS && (
+          <div className={activeTab === 'REPORTS' ? '' : 'hidden'} aria-hidden={activeTab !== 'REPORTS'}>
+            <TransactionsReportPage
+              sales={sales}
+              utangPayments={utangPayments}
+              shifts={shifts}
+              adjustments={adjustments}
+              onReprintSaleReceipt={handleReprintSaleReceipt}
+              onVoidSale={handleVoidSale}
+              onUpdateShiftRecord={handleUpdateShiftRecord}
+              onAddCashAdjustment={handleAddCashAdjustment}
+              onDeleteCashAdjustment={handleDeleteCashAdjustment}
+              onPrintZReading={handlePrintZReading}
+            />
+          </div>
         )}
       </main>
 

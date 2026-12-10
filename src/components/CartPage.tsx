@@ -54,9 +54,10 @@ interface CartPageProps {
     dueDateOrNote: string;
   }) => void;
   focusTrigger: number;
+  isActive?: boolean;
 }
 
-export const CartPage: React.FC<CartPageProps> = ({
+export const CartPage: React.FC<CartPageProps> = React.memo(({
   products,
   cart,
   discount,
@@ -75,6 +76,7 @@ export const CartPage: React.FC<CartPageProps> = ({
   onDeleteParkedCart,
   onCompleteSale,
   focusTrigger,
+  isActive = true,
 }) => {
   const [skuQuery, setSkuQuery] = useState('');
   const [showDropdown, setShowDropdown] = useState(false);
@@ -131,8 +133,10 @@ export const CartPage: React.FC<CartPageProps> = ({
 
   // Refocus barcode insert bar when requested (e.g. after closing receipt modal)
   useEffect(() => {
-    skuInputRef.current?.focus();
-  }, [focusTrigger]);
+    if (isActive) {
+      skuInputRef.current?.focus();
+    }
+  }, [focusTrigger, isActive]);
 
   const triggerRowHighlight = (productId: string) => {
     setHighlightedProductId(productId);
@@ -178,58 +182,61 @@ export const CartPage: React.FC<CartPageProps> = ({
     entries: Array<{ bc: string; nm: string; cat: string; note: string }>;
   }>({ source: null, entries: [] });
 
-  // Global Hardware Barcode Scanner & F9 hotkey listener
-  useEffect(() => {
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'F9') {
-        e.preventDefault();
-        handleAttemptCompleteSale();
-        return;
-      }
+  // Global Hardware Barcode Scanner & F9 hotkey listener (active only when Cart tab is visible)
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    if (e.key === 'F9') {
+      e.preventDefault();
+      handleAttemptCompleteSale();
+      return;
+    }
 
-      const activeEl = document.activeElement as HTMLElement | null;
-      const isOtherInputFocused =
-        activeEl &&
-        (activeEl.tagName === 'INPUT' ||
-          activeEl.tagName === 'TEXTAREA' ||
-          activeEl.tagName === 'SELECT') &&
-        activeEl !== skuInputRef.current;
+    const activeEl = document.activeElement as HTMLElement | null;
+    const isOtherInputFocused =
+      activeEl &&
+      (activeEl.tagName === 'INPUT' ||
+        activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT') &&
+      activeEl !== skuInputRef.current;
 
-      if (isOtherInputFocused) {
-        return;
-      }
+    if (isOtherInputFocused) {
+      return;
+    }
 
-      const now = performance.now();
-      const delta = now - scannerBufferRef.current.lastTime;
+    const now = performance.now();
+    const delta = now - scannerBufferRef.current.lastTime;
 
-      if (e.key === 'Enter') {
-        if (scannerBufferRef.current.chars.length >= 3 && delta < 80) {
-          const scannedCode = scannerBufferRef.current.chars.trim();
-          scannerBufferRef.current = { chars: '', lastTime: 0 };
-          const exactProduct = barcodeLookupMap.get(scannedCode.toLowerCase());
-          if (exactProduct) {
-            e.preventDefault();
-            handleSelectOrScanProduct(exactProduct);
-            return;
-          }
-        }
+    if (e.key === 'Enter') {
+      if (scannerBufferRef.current.chars.length >= 3 && delta < 80) {
+        const scannedCode = scannerBufferRef.current.chars.trim();
         scannerBufferRef.current = { chars: '', lastTime: 0 };
-        return;
-      }
-
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (delta < 35) {
-          scannerBufferRef.current.chars += e.key;
-        } else {
-          scannerBufferRef.current.chars = e.key;
+        const exactProduct = barcodeLookupMap.get(scannedCode.toLowerCase());
+        if (exactProduct) {
+          e.preventDefault();
+          handleSelectOrScanProduct(exactProduct);
+          return;
         }
-        scannerBufferRef.current.lastTime = now;
       }
-    };
+      scannerBufferRef.current = { chars: '', lastTime: 0 };
+      return;
+    }
 
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  });
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (delta < 35) {
+        scannerBufferRef.current.chars += e.key;
+      } else {
+        scannerBufferRef.current.chars = e.key;
+      }
+      scannerBufferRef.current.lastTime = now;
+    }
+  };
+
+  useEffect(() => {
+    if (!isActive) return;
+    const listener = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, [isActive]);
 
   const allCigaretteProducts = useMemo(
     () => products.filter((p) => isCigaretteProduct(p)),
@@ -1282,4 +1289,4 @@ export const CartPage: React.FC<CartPageProps> = ({
       </div>
     </div>
   );
-};
+});

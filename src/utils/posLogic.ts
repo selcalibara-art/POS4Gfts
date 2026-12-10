@@ -210,14 +210,16 @@ export function mergeCatalogKeepNewBatch(
   });
 }
 
+const PHP_NUMBER_FORMAT = new Intl.NumberFormat('en-PH', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 export function formatPHP(amount: number): string {
   const safe = Number.isFinite(amount) ? amount : 0;
   const isNegative = safe < -0.0001;
   const abs = Math.abs(safe);
-  const formatted = abs.toLocaleString('en-PH', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  const formatted = PHP_NUMBER_FORMAT.format(abs);
   return isNegative ? `-₱${formatted}` : `₱${formatted}`;
 }
 

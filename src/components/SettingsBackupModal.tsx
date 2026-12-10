@@ -51,7 +51,7 @@ interface SettingsBackupModalProps {
   onLockCurrentDevice?: () => void;
 }
 
-export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({
+export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.memo(({
   isOpen,
   onClose,
   settings,
@@ -631,4 +631,4 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = ({
       </div>
     </div>
   );
-};
+});
