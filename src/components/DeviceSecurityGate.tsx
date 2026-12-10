@@ -12,7 +12,10 @@ import {
   KeyRound,
   RefreshCw,
 } from 'lucide-react';
-import { isValidDeviceAccessPassword } from '../utils/posLogic';
+import {
+  isValidDeviceAccessPassword,
+  isValidOwnerPassword,
+} from '../utils/posLogic';
 import { PosDeviceRecord } from '../services/cloudSync';
 
 interface DeviceSecurityGateProps {
@@ -52,6 +55,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
   const [showOwnerOverride, setShowOwnerOverride] = useState(false);
   const isOwnerOverrideOpen = showOwnerOverride || Boolean(syncWarning);
   const [ownerConfirmPass, setOwnerConfirmPass] = useState('');
+  const [showOwnerConfirmPass, setShowOwnerConfirmPass] = useState(false);
   const [ownerOverrideError, setOwnerOverrideError] = useState<string | null>(null);
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
@@ -63,8 +67,14 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
       return;
     }
 
+    // Dedicated Store Owner password unlocks the device immediately without waiting for another device
+    if (isValidOwnerPassword(password)) {
+      await onOwnerDirectApproveSelf(deviceName.trim());
+      return;
+    }
+
     if (!isValidDeviceAccessPassword(password)) {
-      setErrorMsg('Incorrect store password. Access requires the valid store password.');
+      setErrorMsg('Incorrect password. Enter the store access password or owner password.');
       return;
     }
 
@@ -74,8 +84,8 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
   const handleOwnerPassOverride = async (e: React.FormEvent) => {
     e.preventDefault();
     setOwnerOverrideError(null);
-    if (!isValidDeviceAccessPassword(ownerConfirmPass)) {
-      setOwnerOverrideError('Invalid owner confirmation password.');
+    if (!isValidOwnerPassword(ownerConfirmPass)) {
+      setOwnerOverrideError('Incorrect owner password.');
       return;
     }
     await onOwnerDirectApproveSelf(deviceName.trim() || initialDeviceName);
@@ -153,7 +163,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                 htmlFor="device-password-input"
                 className="block text-xs leading-4 font-medium text-neutral-700 mb-1"
               >
-                Store Access Password
+                Store Access or Owner Password
               </label>
               <div className="relative">
                 <input
@@ -163,7 +173,7 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                   autoFocus
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Enter store access password"
+                  placeholder="Enter store or owner password"
                   className="w-full pl-3 pr-10 py-2 text-sm leading-5 font-medium bg-[#F6F6F4] border border-neutral-300 rounded-xl text-[#181818] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#181818]"
                 />
                 <button
@@ -289,21 +299,42 @@ export const DeviceSecurityGate: React.FC<DeviceSecurityGateProps> = ({
                       htmlFor="owner-override-password-input"
                       className="block text-xs leading-4 font-medium text-neutral-700"
                     >
-                      Re-enter Owner Password to Confirm This Device
+                      Enter Owner Password to Confirm This Device
                     </label>
                     <div className="flex gap-2">
-                      <input
-                        id="owner-override-password-input"
-                        type="password"
-                        value={ownerConfirmPass}
-                        onChange={(e) => setOwnerConfirmPass(e.target.value)}
-                        placeholder="Owner password"
-                        className="flex-1 min-w-0 px-3 py-2 text-xs leading-4 border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#181818] bg-white"
-                      />
+                      <div className="relative flex-1 min-w-0">
+                        <input
+                          id="owner-override-password-input"
+                          type={showOwnerConfirmPass ? 'text' : 'password'}
+                          value={ownerConfirmPass}
+                          onChange={(e) => {
+                            setOwnerConfirmPass(e.target.value);
+                            if (ownerOverrideError) setOwnerOverrideError(null);
+                          }}
+                          placeholder="Owner password"
+                          className="w-full pl-3 pr-8 py-2 text-xs leading-4 border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#181818] bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowOwnerConfirmPass((v) => !v)}
+                          aria-label={
+                            showOwnerConfirmPass
+                              ? 'Hide owner password'
+                              : 'Show owner password'
+                          }
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-neutral-500 hover:text-[#181818]"
+                        >
+                          {showOwnerConfirmPass ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
                       <button
                         type="submit"
                         disabled={isSubmitting}
-                        className="px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs leading-4 font-semibold rounded-lg whitespace-nowrap"
+                        className="px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs leading-4 font-semibold rounded-lg whitespace-nowrap shrink-0"
                       >
                         Confirm Device
                       </button>

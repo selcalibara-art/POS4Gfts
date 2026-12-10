@@ -1379,6 +1379,16 @@ export function isValidDeviceAccessPassword(input: string): boolean {
 }
 
 /**
+ * Validates the dedicated Store Owner password ('Jumong23') used for instant
+ * direct device unlock (even when another approved device cannot confirm)
+ * and owner-authorized actions.
+ */
+export function isValidOwnerPassword(input: string): boolean {
+  const cleaned = String(input || '').trim();
+  return cleaned === 'Jumong23';
+}
+
+/**
  * Generates a human-readable device label from a User-Agent string
  * so the owner can easily identify which PC, phone, or tablet is requesting access.
  */

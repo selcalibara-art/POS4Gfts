@@ -21,6 +21,7 @@ import {
 import {
   formatPHP,
   isValidDeviceAccessPassword,
+  isValidOwnerPassword,
   roundCurrency,
   type UtangVoidOrRemoveRequest,
 } from '../utils/posLogic';
@@ -131,9 +132,12 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
     e.preventDefault();
     if (!removalTarget) return;
 
-    if (!isValidDeviceAccessPassword(voidPassword)) {
+    if (
+      !isValidDeviceAccessPassword(voidPassword) &&
+      !isValidOwnerPassword(voidPassword)
+    ) {
       setVoidPasswordError(
-        'Incorrect password. Please enter your store login password.'
+        'Incorrect password. Please enter your store login or owner password.'
       );
       return;
     }

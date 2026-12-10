@@ -619,23 +619,8 @@ export default function App() {
     }
   };
 
-  // Owner Direct Self-Confirm (when the owner is setting up the new device themselves)
+  // Owner Direct Self-Confirm (instant 0ms unlock via Owner Password; syncs APPROVED record in background)
   const handleOwnerDirectApproveSelf = async (deviceName: string) => {
-    setIsDeviceSubmitting(true);
-    let syncedToCloud = true;
-    try {
-      await upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
-        id: localDevice.deviceId,
-        deviceName,
-        userAgent: localDevice.userAgent,
-        status: 'APPROVED',
-        requestedAt: new Date().toISOString(),
-        approvedBy: 'Store Owner Direct Confirmation',
-      });
-    } catch {
-      syncedToCloud = false;
-    }
-
     try {
       localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_NAME, deviceName);
       localStorage.setItem(DEVICE_STORAGE_KEYS.DEVICE_APPROVED, 'true');
@@ -644,12 +629,19 @@ export default function App() {
     }
     setDeviceSyncWarning(null);
     setDeviceAccessState('APPROVED');
-    showQuickNotice(
-      syncedToCloud
-        ? `Device "${deviceName}" confirmed by Store Owner!`
-        : `Device "${deviceName}" unlocked locally (Cloud sync will resume when quota resets).`
-    );
-    setIsDeviceSubmitting(false);
+    showQuickNotice(`Device "${deviceName}" unlocked by Store Owner!`);
+
+    // Best-effort background registration in Cloud (never blocks instant owner access)
+    void upsertDeviceRecordToCloud(SHARED_STORE_OWNER_ID, {
+      id: localDevice.deviceId,
+      deviceName,
+      userAgent: localDevice.userAgent,
+      status: 'APPROVED',
+      requestedAt: new Date().toISOString(),
+      approvedBy: 'Store Owner Password',
+    }).catch(() => {
+      // Cloud registration will catch up once quota/network is available
+    });
   };
 
   const handleOwnerGoogleApproveSelf = async (deviceName: string) => {

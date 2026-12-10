@@ -748,14 +748,20 @@ test('generateSevenDayStoreSimulation produces 7 full days of opening-to-closing
   assert.equal(todayMetrics.expectedCashInDrawer, 1075); // 1000 + 110 - 35
 });
 
-test('isValidDeviceAccessPassword validates /Calibara0911 and Calibara0911 and rejects invalid passwords', async () => {
-  const { isValidDeviceAccessPassword, detectReadableDeviceName } = await import('./posLogic');
+test('isValidDeviceAccessPassword and isValidOwnerPassword validate credentials accurately', async () => {
+  const { isValidDeviceAccessPassword, isValidOwnerPassword, detectReadableDeviceName } = await import('./posLogic');
   assert.equal(isValidDeviceAccessPassword('/Calibara0911'), true);
   assert.equal(isValidDeviceAccessPassword('  /Calibara0911  '), true);
   assert.equal(isValidDeviceAccessPassword('Calibara0911'), true);
   assert.equal(isValidDeviceAccessPassword('calibara0911'), false);
   assert.equal(isValidDeviceAccessPassword('wrongpass'), false);
   assert.equal(isValidDeviceAccessPassword(''), false);
+
+  assert.equal(isValidOwnerPassword('Jumong23'), true);
+  assert.equal(isValidOwnerPassword('  Jumong23  '), true);
+  assert.equal(isValidOwnerPassword('jumong23'), false);
+  assert.equal(isValidOwnerPassword('/Calibara0911'), false);
+  assert.equal(isValidOwnerPassword(''), false);
 
   assert.equal(
     detectReadableDeviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36'),
