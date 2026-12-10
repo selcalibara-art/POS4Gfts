@@ -33,12 +33,14 @@ import {
   aggregateCustomerUtang,
   calculateCartTotals,
   computeCheckoutSettlement,
+  computeUtangVoidOrRemove,
   generateReceiptNumber,
   generateSevenDayStoreSimulation,
   mergeCatalogKeepNewBatch,
   mergeStoreCatalogWithImports,
   normalizeCustomerName,
   roundCurrency,
+  type UtangVoidOrRemoveRequest,
 } from './utils/posLogic';
 import { CartPage } from './components/CartPage';
 import { ProductsPage } from './components/ProductsPage';
@@ -1799,6 +1801,61 @@ export default function App() {
     [saveDeltaToCloud]
   );
 
+  // Password-Protected Void / Remove Utang Handler (Write-Through: 0ms L1 + Fast Targeted L2 Push)
+  const handleVoidOrRemoveUtang = useCallback(
+    (request: UtangVoidOrRemoveRequest) => {
+      const store = latestStoreRef.current;
+      const result = computeUtangVoidOrRemove(
+        {
+          products: store.products,
+          sales: store.sales,
+          utangPayments: store.utangPayments,
+        },
+        request
+      );
+      if (!result.changed) return;
+
+      const nextPartial: Partial<FullStoreState> = {};
+      if (result.restoredProductsForCloud.length > 0) {
+        nextPartial.products = result.nextProducts;
+      }
+      if (result.upsertSales.length > 0 || result.deleteSaleIds.length > 0) {
+        nextPartial.sales = result.nextSales;
+      }
+      if (result.deleteUtangPaymentIds.length > 0) {
+        nextPartial.utangPayments = result.nextUtangPayments;
+      }
+
+      void saveDeltaToCloud(nextPartial, {
+        upsertProducts: result.restoredProductsForCloud,
+        upsertSales: result.upsertSales,
+        deleteSaleIds: result.deleteSaleIds,
+        deleteUtangPaymentIds: result.deleteUtangPaymentIds,
+      });
+
+      if (request.kind === 'PAYMENT') {
+        showQuickNotice('Removed Utang payment record and synced to Cloud.');
+      } else if (request.kind === 'CUSTOMER') {
+        const verb = request.mode === 'VOID' ? 'Voided' : 'Removed';
+        const stockMsg =
+          result.restoredProductsForCloud.length > 0
+            ? ' & restored stock'
+            : '';
+        showQuickNotice(
+          `${verb} Utang for ${request.customerName}${stockMsg} (saved to Cloud).`
+        );
+      } else {
+        const verb = request.mode === 'VOID' ? 'Voided' : 'Removed';
+        const stockMsg =
+          result.restoredProductsForCloud.length > 0
+            ? ' & restored stock'
+            : '';
+        showQuickNotice(`${verb} Utang receipt${stockMsg} (saved to Cloud).`);
+      }
+    },
+    [saveDeltaToCloud, showQuickNotice]
+  );
+
   // Shift & Cash Drawer Adjustment Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
   const handleUpdateShiftRecord = useCallback(
     (record: DailyShiftRecord) => {
@@ -2129,6 +2186,7 @@ export default function App() {
             <UtangLedgerPage
               customerSummaries={customerSummaries}
               onRecordUtangPayment={handleRecordUtangPayment}
+              onVoidOrRemoveUtang={handleVoidOrRemoveUtang}
               onReprintSaleReceipt={handleReprintSaleReceipt}
               onReprintPaymentReceipt={handleReprintPaymentReceipt}
             />

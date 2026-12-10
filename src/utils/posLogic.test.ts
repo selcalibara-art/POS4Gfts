@@ -767,3 +767,150 @@ test('isValidDeviceAccessPassword validates /Calibara0911 and Calibara0911 and r
   );
 });
 
+test('computeUtangVoidOrRemove handles single sale void/remove, customer Utang clearing, and payment removal', async () => {
+  const { computeUtangVoidOrRemove } = await import('./posLogic');
+  const baseProducts = [
+    {
+      id: 'p1',
+      barcode: '111',
+      name: 'Nescafe Twin Pack',
+      category: 'Beverages',
+      capitalPrice: 12,
+      sellingPrice: 15,
+      stock: 10,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  ];
+  const baseSales = [
+    {
+      id: 'sale-utg-1',
+      receiptNo: '#FGS-2026-0001',
+      createdAt: '2026-12-05T10:00:00.000Z',
+      items: [
+        {
+          productId: 'p1',
+          barcode: '111',
+          name: 'Nescafe Twin Pack',
+          category: 'Beverages',
+          capitalPrice: 12,
+          originalSellingPrice: 15,
+          unitPrice: 15,
+          quantity: 4,
+          currentStock: 10,
+        },
+      ],
+      subtotal: 60,
+      discount: 0,
+      grandTotal: 60,
+      totalCost: 48,
+      netProfit: 12,
+      paymentType: 'UTANG' as const,
+      amountTendered: 0,
+      change: 0,
+      utangAmount: 60,
+      customerName: 'Aling Nena',
+    },
+    {
+      id: 'sale-utg-2',
+      receiptNo: '#FGS-2026-0002',
+      createdAt: '2026-12-06T10:00:00.000Z',
+      items: [
+        {
+          productId: 'p1',
+          barcode: '111',
+          name: 'Nescafe Twin Pack',
+          category: 'Beverages',
+          capitalPrice: 12,
+          originalSellingPrice: 15,
+          unitPrice: 15,
+          quantity: 2,
+          currentStock: 10,
+        },
+      ],
+      subtotal: 30,
+      discount: 0,
+      grandTotal: 30,
+      totalCost: 24,
+      netProfit: 6,
+      paymentType: 'UTANG' as const,
+      amountTendered: 0,
+      change: 0,
+      utangAmount: 30,
+      customerName: 'Mang Kanor',
+    },
+  ];
+  const basePayments = [
+    {
+      id: 'utgpay-1',
+      receiptNo: '#UTG-2026-0001',
+      createdAt: '2026-12-06T12:00:00.000Z',
+      customerName: 'Aling Nena',
+      paymentMethod: 'CASH' as const,
+      previousBalance: 60,
+      amountPaid: 20,
+      remainingBalance: 40,
+    },
+  ];
+
+  // 1. Void single Utang sale restores stock and voids only that sale
+  const voidSaleRes = computeUtangVoidOrRemove(
+    { products: baseProducts, sales: baseSales, utangPayments: basePayments },
+    { kind: 'SALE', saleId: 'sale-utg-2', mode: 'VOID', restoreStock: true },
+    '2026-12-09T10:00:00.000Z'
+  );
+  assert.equal(voidSaleRes.changed, true);
+  assert.equal(voidSaleRes.nextProducts[0].stock, 12);
+  assert.equal(voidSaleRes.upsertSales.length, 1);
+  assert.equal(voidSaleRes.upsertSales[0].voided, true);
+  assert.equal(voidSaleRes.deleteSaleIds.length, 0);
+  const afterVoidKanor = aggregateCustomerUtang(
+    voidSaleRes.nextSales,
+    voidSaleRes.nextUtangPayments
+  );
+  assert.equal(afterVoidKanor.find((c) => c.normalizedName === 'mang kanor'), undefined);
+  assert.equal(afterVoidKanor.find((c) => c.normalizedName === 'aling nena')?.currentBalance, 40);
+
+  // 2. Remove single Utang sale permanently without restoring stock
+  const removeNoRestore = computeUtangVoidOrRemove(
+    { products: baseProducts, sales: baseSales, utangPayments: basePayments },
+    { kind: 'SALE', saleId: 'sale-utg-2', mode: 'REMOVE', restoreStock: false }
+  );
+  assert.equal(removeNoRestore.nextProducts[0].stock, 10);
+  assert.deepEqual(removeNoRestore.deleteSaleIds, ['sale-utg-2']);
+  assert.equal(removeNoRestore.nextSales.length, 1);
+
+  // 3. Void entire customer Utang account clears both Utang sales and linked payments, leaving other customers intact
+  const voidCustomerRes = computeUtangVoidOrRemove(
+    { products: baseProducts, sales: baseSales, utangPayments: basePayments },
+    {
+      kind: 'CUSTOMER',
+      normalizedName: 'aling nena',
+      customerName: 'Aling Nena',
+      mode: 'VOID',
+      restoreStock: true,
+    }
+  );
+  assert.equal(voidCustomerRes.changed, true);
+  assert.equal(voidCustomerRes.nextProducts[0].stock, 14);
+  assert.equal(voidCustomerRes.upsertSales.length, 1);
+  assert.deepEqual(voidCustomerRes.deleteUtangPaymentIds, ['utgpay-1']);
+  const afterVoidNena = aggregateCustomerUtang(
+    voidCustomerRes.nextSales,
+    voidCustomerRes.nextUtangPayments
+  );
+  assert.equal(afterVoidNena.length, 1);
+  assert.equal(afterVoidNena[0].normalizedName, 'mang kanor');
+
+  // 4. Remove single Utang payment restores customer balance back to full amount
+  const removePayRes = computeUtangVoidOrRemove(
+    { products: baseProducts, sales: baseSales, utangPayments: basePayments },
+    { kind: 'PAYMENT', paymentId: 'utgpay-1' }
+  );
+  assert.equal(removePayRes.changed, true);
+  assert.deepEqual(removePayRes.deleteUtangPaymentIds, ['utgpay-1']);
+  const afterRemovePay = aggregateCustomerUtang(
+    removePayRes.nextSales,
+    removePayRes.nextUtangPayments
+  );
+  assert.equal(afterRemovePay.find((c) => c.normalizedName === 'aling nena')?.currentBalance, 60);
+});

@@ -7,13 +7,28 @@ import {
   ChevronUp,
   CheckCircle2,
   X,
+  Trash2,
+  Lock,
+  Eye,
+  EyeOff,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   CustomerUtangSummary,
   SaleTransaction,
   UtangPaymentTransaction,
 } from '../types/pos';
-import { formatPHP, roundCurrency } from '../utils/posLogic';
+import {
+  formatPHP,
+  isValidDeviceAccessPassword,
+  roundCurrency,
+  type UtangVoidOrRemoveRequest,
+} from '../utils/posLogic';
+
+type UtangRemovalTarget =
+  | { kind: 'CUSTOMER'; customer: CustomerUtangSummary }
+  | { kind: 'SALE'; customerName: string; sale: SaleTransaction }
+  | { kind: 'PAYMENT'; customerName: string; payment: UtangPaymentTransaction };
 
 interface UtangLedgerPageProps {
   customerSummaries: CustomerUtangSummary[];
@@ -25,6 +40,7 @@ interface UtangLedgerPageProps {
     gcashRefNo?: string;
     note?: string;
   }) => void;
+  onVoidOrRemoveUtang: (request: UtangVoidOrRemoveRequest) => void;
   onReprintSaleReceipt: (sale: SaleTransaction) => void;
   onReprintPaymentReceipt: (payment: UtangPaymentTransaction) => void;
 }
@@ -32,6 +48,7 @@ interface UtangLedgerPageProps {
 export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
   customerSummaries,
   onRecordUtangPayment,
+  onVoidOrRemoveUtang,
   onReprintSaleReceipt,
   onReprintPaymentReceipt,
 }) => {
@@ -80,6 +97,70 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
     setAmountPaidStr(customer.currentBalance.toFixed(2));
     setGcashRefNo('');
     setPaymentNote('');
+  };
+
+  // Password-Protected Void / Remove Utang Modal state
+  const [removalTarget, setRemovalTarget] = useState<UtangRemovalTarget | null>(
+    null
+  );
+  const [removalMode, setRemovalMode] = useState<'VOID' | 'REMOVE'>('VOID');
+  const [restoreStock, setRestoreStock] = useState(true);
+  const [voidPassword, setVoidPassword] = useState('');
+  const [showVoidPassword, setShowVoidPassword] = useState(false);
+  const [voidPasswordError, setVoidPasswordError] = useState<string | null>(
+    null
+  );
+
+  const openRemovalModal = (target: UtangRemovalTarget) => {
+    setRemovalTarget(target);
+    setRemovalMode('VOID');
+    setRestoreStock(true);
+    setVoidPassword('');
+    setShowVoidPassword(false);
+    setVoidPasswordError(null);
+  };
+
+  const closeRemovalModal = () => {
+    setRemovalTarget(null);
+    setVoidPassword('');
+    setShowVoidPassword(false);
+    setVoidPasswordError(null);
+  };
+
+  const handleRemovalSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!removalTarget) return;
+
+    if (!isValidDeviceAccessPassword(voidPassword)) {
+      setVoidPasswordError(
+        'Incorrect password. Please enter your store login password.'
+      );
+      return;
+    }
+
+    if (removalTarget.kind === 'CUSTOMER') {
+      onVoidOrRemoveUtang({
+        kind: 'CUSTOMER',
+        normalizedName: removalTarget.customer.normalizedName,
+        customerName: removalTarget.customer.customerName,
+        mode: removalMode,
+        restoreStock,
+      });
+    } else if (removalTarget.kind === 'SALE') {
+      onVoidOrRemoveUtang({
+        kind: 'SALE',
+        saleId: removalTarget.sale.id,
+        mode: removalMode,
+        restoreStock,
+      });
+    } else {
+      onVoidOrRemoveUtang({
+        kind: 'PAYMENT',
+        paymentId: removalTarget.payment.id,
+      });
+    }
+
+    closeRemovalModal();
   };
 
   const handlePaymentSubmit = (e: React.FormEvent) => {
@@ -246,7 +327,7 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {hasBalance && (
                         <button
                           type="button"
@@ -276,6 +357,18 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                         ) : (
                           <ChevronDown className="w-4 h-4" />
                         )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openRemovalModal({ kind: 'CUSTOMER', customer })
+                        }
+                        aria-label={`Void or remove Utang for ${customer.customerName}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-sm leading-5 font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-xl whitespace-nowrap"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>Void / Remove</span>
                       </button>
                     </div>
                   </div>
@@ -308,14 +401,31 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                                   }
                                 )}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => onReprintSaleReceipt(sale)}
-                                className="inline-flex items-center gap-1 text-xs leading-4 text-neutral-700 hover:text-[#181818] font-semibold underline"
-                              >
-                                <Printer className="w-3.5 h-3.5" />
-                                <span>Print Slip</span>
-                              </button>
+                              <div className="flex items-center gap-3 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => onReprintSaleReceipt(sale)}
+                                  className="inline-flex items-center gap-1 text-xs leading-4 text-neutral-700 hover:text-[#181818] font-semibold underline"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  <span>Print Slip</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openRemovalModal({
+                                      kind: 'SALE',
+                                      customerName: customer.customerName,
+                                      sale,
+                                    })
+                                  }
+                                  aria-label={`Void or remove Utang receipt ${sale.receiptNo}`}
+                                  className="inline-flex items-center gap-1 text-xs leading-4 text-rose-700 hover:text-rose-900 font-semibold"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>Void / Remove</span>
+                                </button>
+                              </div>
                             </div>
 
                             <div className="divide-y divide-neutral-100 border-y border-neutral-100 py-2">
@@ -389,14 +499,31 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                                 <div className="font-mono text-base leading-6 font-semibold tabular-nums text-emerald-700">
                                   +{formatPHP(pay.amountPaid)}
                                 </div>
-                                <button
-                                  type="button"
-                                  onClick={() => onReprintPaymentReceipt(pay)}
-                                  className="inline-flex items-center gap-1 text-xs leading-4 font-semibold text-neutral-700 hover:text-[#181818] underline mt-1"
-                                >
-                                  <Printer className="w-3.5 h-3.5" />
-                                  <span>Receipt</span>
-                                </button>
+                                <div className="flex items-center justify-end gap-3 mt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => onReprintPaymentReceipt(pay)}
+                                    className="inline-flex items-center gap-1 text-xs leading-4 font-semibold text-neutral-700 hover:text-[#181818] underline"
+                                  >
+                                    <Printer className="w-3.5 h-3.5" />
+                                    <span>Receipt</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openRemovalModal({
+                                        kind: 'PAYMENT',
+                                        customerName: customer.customerName,
+                                        payment: pay,
+                                      })
+                                    }
+                                    aria-label={`Remove Utang payment ${pay.receiptNo}`}
+                                    className="inline-flex items-center gap-1 text-xs leading-4 font-semibold text-rose-700 hover:text-rose-900"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                    <span>Remove</span>
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           ))}
@@ -583,6 +710,264 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                 >
                   <Printer className="w-4 h-4" />
                   <span>Save &amp; Print Utang Payment Receipt</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Password-Protected Void / Remove Utang Modal */}
+      {removalTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#181818]/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="void-remove-utang-modal-title"
+        >
+          <div className="bg-white border border-neutral-200 rounded-2xl max-w-md w-full overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200 bg-rose-50/70">
+              <div className="flex items-center gap-2">
+                <Lock className="w-5 h-5 text-rose-700 shrink-0" />
+                <h2
+                  id="void-remove-utang-modal-title"
+                  className="text-lg leading-6 font-semibold text-[#181818]"
+                >
+                  {removalTarget.kind === 'PAYMENT'
+                    ? 'Remove Utang Payment'
+                    : 'Void or Remove Utang'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={closeRemovalModal}
+                aria-label="Close Void or Remove Utang Modal"
+                className="p-2 text-neutral-500 hover:text-[#181818] rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRemovalSubmit} className="p-6 space-y-4">
+              {/* Target Summary */}
+              <div className="p-4 bg-[#F6F6F4] border border-neutral-200 rounded-xl space-y-1.5">
+                {removalTarget.kind === 'CUSTOMER' && (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs leading-4 font-medium text-neutral-500">
+                        Customer Utang Account
+                      </span>
+                      <span className="font-mono text-base leading-6 font-semibold tabular-nums text-amber-700">
+                        {formatPHP(removalTarget.customer.currentBalance)}
+                      </span>
+                    </div>
+                    <div className="text-base leading-6 font-semibold text-[#181818]">
+                      {removalTarget.customer.customerName}
+                    </div>
+                    <div className="text-xs leading-4 text-neutral-600">
+                      {removalTarget.customer.sales.length} credit{' '}
+                      {removalTarget.customer.sales.length === 1
+                        ? 'purchase'
+                        : 'purchases'}
+                      {removalTarget.customer.payments.length > 0
+                        ? ` · ${removalTarget.customer.payments.length} recorded ${
+                            removalTarget.customer.payments.length === 1
+                              ? 'payment'
+                              : 'payments'
+                          }`
+                        : ''}
+                    </div>
+                  </>
+                )}
+
+                {removalTarget.kind === 'SALE' && (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs leading-4 font-semibold text-neutral-600">
+                        {removalTarget.sale.receiptNo}
+                      </span>
+                      <span className="font-mono text-base leading-6 font-semibold tabular-nums text-amber-700">
+                        {formatPHP(removalTarget.sale.utangAmount)}
+                      </span>
+                    </div>
+                    <div className="text-base leading-6 font-semibold text-[#181818]">
+                      {removalTarget.customerName}
+                    </div>
+                    <div className="text-xs leading-4 text-neutral-600">
+                      {removalTarget.sale.items.length}{' '}
+                      {removalTarget.sale.items.length === 1 ? 'item' : 'items'}{' '}
+                      · Total {formatPHP(removalTarget.sale.grandTotal)}
+                    </div>
+                  </>
+                )}
+
+                {removalTarget.kind === 'PAYMENT' && (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs leading-4 font-semibold text-neutral-600">
+                        {removalTarget.payment.receiptNo}
+                      </span>
+                      <span className="font-mono text-base leading-6 font-semibold tabular-nums text-emerald-700">
+                        +{formatPHP(removalTarget.payment.amountPaid)}
+                      </span>
+                    </div>
+                    <div className="text-base leading-6 font-semibold text-[#181818]">
+                      {removalTarget.customerName}
+                    </div>
+                    <div className="text-xs leading-4 text-neutral-600">
+                      Removing this payment adds{' '}
+                      {formatPHP(removalTarget.payment.amountPaid)} back to the
+                      customer&apos;s Utang balance.
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Action Mode Selector (Void vs Remove Permanently) for Customer & Sale */}
+              {removalTarget.kind !== 'PAYMENT' && (
+                <div className="space-y-3">
+                  <span className="block text-sm leading-5 font-semibold text-neutral-800">
+                    Choose Action
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setRemovalMode('VOID')}
+                      className={`p-3 rounded-xl text-left border transition-colors ${
+                        removalMode === 'VOID'
+                          ? 'bg-[#181818] text-white border-[#181818]'
+                          : 'bg-white text-neutral-700 border-neutral-300 hover:bg-neutral-50'
+                      }`}
+                    >
+                      <div className="text-sm leading-5 font-semibold">
+                        Void Utang
+                      </div>
+                      <div
+                        className={`text-xs leading-4 mt-0.5 ${
+                          removalMode === 'VOID'
+                            ? 'text-neutral-300'
+                            : 'text-neutral-500'
+                        }`}
+                      >
+                        Clears balance &amp; marks VOIDED in reports
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setRemovalMode('REMOVE')}
+                      className={`p-3 rounded-xl text-left border transition-colors ${
+                        removalMode === 'REMOVE'
+                          ? 'bg-rose-700 text-white border-rose-700'
+                          : 'bg-white text-neutral-700 border-neutral-300 hover:bg-rose-50'
+                      }`}
+                    >
+                      <div className="text-sm leading-5 font-semibold">
+                        Remove Permanently
+                      </div>
+                      <div
+                        className={`text-xs leading-4 mt-0.5 ${
+                          removalMode === 'REMOVE'
+                            ? 'text-rose-100'
+                            : 'text-neutral-500'
+                        }`}
+                      >
+                        Deletes record from ledger &amp; cloud
+                      </div>
+                    </button>
+                  </div>
+
+                  <label className="flex items-center gap-2.5 text-sm leading-5 font-medium text-neutral-800 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={restoreStock}
+                      onChange={(e) => setRestoreStock(e.target.checked)}
+                      className="w-4 h-4 rounded border-neutral-300 accent-[#181818]"
+                    />
+                    <span>Restore item quantities back to inventory stock</span>
+                  </label>
+                </div>
+              )}
+
+              {/* Login Password Confirmation */}
+              <div>
+                <label
+                  htmlFor="utang-void-password"
+                  className="block text-sm leading-5 font-semibold text-neutral-800 mb-1.5"
+                >
+                  Store Login Password *
+                </label>
+                <div className="relative">
+                  <input
+                    id="utang-void-password"
+                    type={showVoidPassword ? 'text' : 'password'}
+                    value={voidPassword}
+                    onChange={(e) => {
+                      setVoidPassword(e.target.value);
+                      if (voidPasswordError) setVoidPasswordError(null);
+                    }}
+                    placeholder="Enter store login password..."
+                    autoComplete="current-password"
+                    autoFocus
+                    required
+                    className={`w-full pl-3.5 pr-10 py-2.5 text-sm leading-5 font-medium border rounded-xl focus:outline-none focus:ring-2 ${
+                      voidPasswordError
+                        ? 'border-rose-400 bg-rose-50/40 focus:ring-rose-500'
+                        : 'border-neutral-300 bg-white focus:ring-[#181818]'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowVoidPassword((v) => !v)}
+                    aria-label={
+                      showVoidPassword ? 'Hide password' : 'Show password'
+                    }
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-500 hover:text-[#181818]"
+                  >
+                    {showVoidPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+
+                {voidPasswordError ? (
+                  <p
+                    role="alert"
+                    className="mt-2 flex items-center gap-1.5 text-xs leading-4 font-semibold text-rose-700"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{voidPasswordError}</span>
+                  </p>
+                ) : (
+                  <p className="mt-1.5 text-xs leading-4 text-neutral-500">
+                    Password authorization (same as POS login) is required to
+                    void or remove Utang records.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-neutral-200">
+                <button
+                  type="button"
+                  onClick={closeRemovalModal}
+                  className="px-3 py-2 text-sm leading-5 font-semibold text-neutral-600 hover:text-[#181818]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white text-sm leading-5 font-semibold rounded-xl"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>
+                    {removalTarget.kind === 'PAYMENT'
+                      ? 'Confirm Remove Payment'
+                      : removalMode === 'VOID'
+                      ? 'Confirm Void Utang'
+                      : 'Confirm Remove Permanently'}
+                  </span>
                 </button>
               </div>
             </form>

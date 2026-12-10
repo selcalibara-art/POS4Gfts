@@ -1658,4 +1658,216 @@ export function parsePastPosCsv(
   return parsed;
 }
 
+export type UtangVoidOrRemoveRequest =
+  | {
+      kind: 'SALE';
+      saleId: string;
+      mode: 'VOID' | 'REMOVE';
+      restoreStock: boolean;
+    }
+  | {
+      kind: 'CUSTOMER';
+      normalizedName: string;
+      customerName: string;
+      mode: 'VOID' | 'REMOVE';
+      restoreStock: boolean;
+    }
+  | {
+      kind: 'PAYMENT';
+      paymentId: string;
+    };
 
+export interface UtangVoidOrRemoveResult {
+  changed: boolean;
+  nextProducts: Product[];
+  restoredProductsForCloud: Product[];
+  nextSales: SaleTransaction[];
+  upsertSales: SaleTransaction[];
+  deleteSaleIds: string[];
+  nextUtangPayments: UtangPaymentTransaction[];
+  deleteUtangPaymentIds: string[];
+  affectedSalesCount: number;
+  affectedPaymentsCount: number;
+}
+
+/**
+ * Pure state transition for voiding or permanently removing Utang entries
+ * (a single Utang receipt, an entire customer's Utang ledger, or an Utang payment).
+ * Safely restores inventory stock only for non-voided sales when `restoreStock` is true.
+ */
+export function computeUtangVoidOrRemove(
+  state: {
+    products: Product[];
+    sales: SaleTransaction[];
+    utangPayments: UtangPaymentTransaction[];
+  },
+  request: UtangVoidOrRemoveRequest,
+  nowIso: string = new Date().toISOString()
+): UtangVoidOrRemoveResult {
+  const restoreQtyByProductId = new Map<string, number>();
+  const upsertSales: SaleTransaction[] = [];
+  const deleteSaleIds: string[] = [];
+  const deleteUtangPaymentIds: string[] = [];
+
+  let nextSales = state.sales;
+  let nextUtangPayments = state.utangPayments;
+  let affectedSalesCount = 0;
+  let affectedPaymentsCount = 0;
+
+  if (request.kind === 'PAYMENT') {
+    const exists = state.utangPayments.some((p) => p.id === request.paymentId);
+    if (!exists) {
+      return {
+        changed: false,
+        nextProducts: state.products,
+        restoredProductsForCloud: [],
+        nextSales: state.sales,
+        upsertSales: [],
+        deleteSaleIds: [],
+        nextUtangPayments: state.utangPayments,
+        deleteUtangPaymentIds: [],
+        affectedSalesCount: 0,
+        affectedPaymentsCount: 0,
+      };
+    }
+    nextUtangPayments = state.utangPayments.filter((p) => p.id !== request.paymentId);
+    deleteUtangPaymentIds.push(request.paymentId);
+    affectedPaymentsCount = 1;
+  } else if (request.kind === 'SALE') {
+    const targetSale = state.sales.find((s) => s.id === request.saleId);
+    if (!targetSale) {
+      return {
+        changed: false,
+        nextProducts: state.products,
+        restoredProductsForCloud: [],
+        nextSales: state.sales,
+        upsertSales: [],
+        deleteSaleIds: [],
+        nextUtangPayments: state.utangPayments,
+        deleteUtangPaymentIds: [],
+        affectedSalesCount: 0,
+        affectedPaymentsCount: 0,
+      };
+    }
+    if (request.mode === 'VOID' && targetSale.voided) {
+      return {
+        changed: false,
+        nextProducts: state.products,
+        restoredProductsForCloud: [],
+        nextSales: state.sales,
+        upsertSales: [],
+        deleteSaleIds: [],
+        nextUtangPayments: state.utangPayments,
+        deleteUtangPaymentIds: [],
+        affectedSalesCount: 0,
+        affectedPaymentsCount: 0,
+      };
+    }
+
+    if (request.restoreStock && !targetSale.voided) {
+      for (const item of targetSale.items) {
+        restoreQtyByProductId.set(
+          item.productId,
+          (restoreQtyByProductId.get(item.productId) || 0) + item.quantity
+        );
+      }
+    }
+
+    if (request.mode === 'VOID') {
+      const voidedSale: SaleTransaction = {
+        ...targetSale,
+        voided: true,
+        voidedAt: nowIso,
+      };
+      upsertSales.push(voidedSale);
+      nextSales = state.sales.map((s) => (s.id === targetSale.id ? voidedSale : s));
+    } else {
+      deleteSaleIds.push(targetSale.id);
+      nextSales = state.sales.filter((s) => s.id !== targetSale.id);
+    }
+    affectedSalesCount = 1;
+  } else if (request.kind === 'CUSTOMER') {
+    const targetNorm = normalizeCustomerName(request.normalizedName || request.customerName);
+    const matchingSaleIds = new Set<string>();
+
+    for (const s of state.sales) {
+      if (s.utangAmount <= 0 && s.paymentType !== 'UTANG') continue;
+      const saleNorm = normalizeCustomerName(s.customerName || 'Walk-in Customer');
+      if (saleNorm !== targetNorm) continue;
+      if (request.mode === 'VOID' && s.voided) continue;
+
+      matchingSaleIds.add(s.id);
+      if (request.restoreStock && !s.voided) {
+        for (const item of s.items) {
+          restoreQtyByProductId.set(
+            item.productId,
+            (restoreQtyByProductId.get(item.productId) || 0) + item.quantity
+          );
+        }
+      }
+    }
+
+    if (matchingSaleIds.size > 0) {
+      affectedSalesCount = matchingSaleIds.size;
+      if (request.mode === 'VOID') {
+        nextSales = state.sales.map((s) => {
+          if (!matchingSaleIds.has(s.id)) return s;
+          const voidedSale: SaleTransaction = {
+            ...s,
+            voided: true,
+            voidedAt: nowIso,
+          };
+          upsertSales.push(voidedSale);
+          return voidedSale;
+        });
+      } else {
+        for (const id of matchingSaleIds) deleteSaleIds.push(id);
+        nextSales = state.sales.filter((s) => !matchingSaleIds.has(s.id));
+      }
+    }
+
+    const remainingPayments: UtangPaymentTransaction[] = [];
+    for (const pay of state.utangPayments) {
+      const payNorm = normalizeCustomerName(pay.customerName || '');
+      if (payNorm === targetNorm) {
+        deleteUtangPaymentIds.push(pay.id);
+        affectedPaymentsCount += 1;
+      } else {
+        remainingPayments.push(pay);
+      }
+    }
+    if (affectedPaymentsCount > 0) {
+      nextUtangPayments = remainingPayments;
+    }
+  }
+
+  let nextProducts = state.products;
+  const restoredProductsForCloud: Product[] = [];
+  if (restoreQtyByProductId.size > 0) {
+    nextProducts = state.products.map((prod) => {
+      const restoreQty = restoreQtyByProductId.get(prod.id);
+      if (!restoreQty) return prod;
+      const updatedProd: Product = {
+        ...prod,
+        stock: prod.stock + restoreQty,
+        updatedAt: nowIso,
+      };
+      restoredProductsForCloud.push(updatedProd);
+      return updatedProd;
+    });
+  }
+
+  const changed = affectedSalesCount > 0 || affectedPaymentsCount > 0;
+  return {
+    changed,
+    nextProducts,
+    restoredProductsForCloud,
+    nextSales,
+    upsertSales,
+    deleteSaleIds,
+    nextUtangPayments,
+    deleteUtangPaymentIds,
+    affectedSalesCount,
+    affectedPaymentsCount,
+  };
+}

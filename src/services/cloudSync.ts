@@ -563,6 +563,36 @@ export async function saveUtangPaymentToCloud(
   }
 }
 
+export async function deleteSaleFromCloud(
+  uid: string,
+  saleId: string
+): Promise<void> {
+  const safeId = sanitizeSafeId(saleId, 100);
+  const docId = makeCloudDocId(uid, safeId);
+  const path = `pos_sales/${docId}`;
+  const ref = doc(db, 'pos_sales', docId);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteUtangPaymentFromCloud(
+  uid: string,
+  paymentId: string
+): Promise<void> {
+  const safeId = sanitizeSafeId(paymentId, 100);
+  const docId = makeCloudDocId(uid, safeId);
+  const path = `pos_utang_payments/${docId}`;
+  const ref = doc(db, 'pos_utang_payments', docId);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function saveShiftToCloud(
   uid: string,
   shift: DailyShiftRecord
@@ -791,7 +821,9 @@ export interface TargetedCloudDelta {
   upsertProducts?: Product[];
   deleteProductIds?: string[];
   upsertSales?: SaleTransaction[];
+  deleteSaleIds?: string[];
   upsertUtangPayments?: UtangPaymentTransaction[];
+  deleteUtangPaymentIds?: string[];
   upsertShifts?: DailyShiftRecord[];
   upsertAdjustments?: CashDrawerAdjustment[];
   deleteAdjustmentIds?: string[];
@@ -844,9 +876,19 @@ export function syncTargetedCloudDelta(
         ops.push(saveSaleToCloud(uid, s));
       }
     }
+    if (delta.deleteSaleIds?.length) {
+      for (const id of delta.deleteSaleIds) {
+        ops.push(deleteSaleFromCloud(uid, id));
+      }
+    }
     if (delta.upsertUtangPayments?.length) {
       for (const u of delta.upsertUtangPayments) {
         ops.push(saveUtangPaymentToCloud(uid, u));
+      }
+    }
+    if (delta.deleteUtangPaymentIds?.length) {
+      for (const id of delta.deleteUtangPaymentIds) {
+        ops.push(deleteUtangPaymentFromCloud(uid, id));
       }
     }
     if (delta.upsertShifts?.length) {
