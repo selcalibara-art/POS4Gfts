@@ -23,10 +23,12 @@ import {
 } from '../types/pos';
 import {
   CloudSyncState,
+  DEFAULT_CLOUD_API_URL,
   PosDeviceRecord,
   SAMPLE_GOOGLE_APPS_SCRIPT_CODE,
   getStoredApiUrl,
   isCloudConfigured,
+  resetApiUrlToDefault,
   setStoredApiUrl,
   testCloudConnection,
 } from '../services/cloudSync';
@@ -124,6 +126,17 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
       message: 'Cloud URL cleared. Running in offline local cache mode.',
     });
     setTimeout(() => setTestResult(null), 3500);
+  };
+
+  const handleResetDefaultCloudUrl = () => {
+    const defaultUrl = resetApiUrlToDefault();
+    setApiUrl(defaultUrl);
+    onCloudUrlChanged?.(defaultUrl);
+    setTestResult({
+      success: true,
+      message: 'Restored built-in Store Cloud URL! Auto-sync is active.',
+    });
+    setTimeout(() => setTestResult(null), 4000);
   };
 
   const handleTestConnection = async () => {
@@ -317,8 +330,8 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
                   </div>
                   <p className="text-xs leading-4 font-medium text-neutral-600 mt-0.5">
                     {lastSavedTime && hasCloudUrl
-                      ? `Last auto-sync: ${lastSavedTime} · Auto-syncs every sale, stock edit, and Utang payment`
-                      : 'Instant local cache + automatic Google Sheets sync with zero quota limits.'}
+                      ? `Last auto-sync: ${lastSavedTime} · Auto-syncs on every sale, void, product edit, and every 2.5 min while idle`
+                      : 'Pre-connected Google Sheets sync · Auto-syncs on every change and every 2.5 min while idle.'}
                   </p>
                 </div>
               </div>
@@ -384,14 +397,25 @@ export const SettingsBackupModal: React.FC<SettingsBackupModalProps> = React.mem
                   Save
                 </button>
               </div>
-              <div className="flex items-center justify-between mt-2">
-                <button
-                  type="button"
-                  onClick={handleClearCloudUrl}
-                  className="text-xs leading-4 text-neutral-500 underline hover:text-[#181818]"
-                >
-                  Clear URL (Local Mode)
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleClearCloudUrl}
+                    className="text-xs leading-4 text-neutral-500 underline hover:text-[#181818]"
+                  >
+                    Clear URL (Local Mode)
+                  </button>
+                  {apiUrl.trim() !== DEFAULT_CLOUD_API_URL && (
+                    <button
+                      type="button"
+                      onClick={handleResetDefaultCloudUrl}
+                      className="text-xs leading-4 font-semibold text-[#181818] underline hover:text-neutral-600"
+                    >
+                      Use Store Default URL
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={handleTestConnection}

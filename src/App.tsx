@@ -55,6 +55,7 @@ import {
 import {
   CLOUD_STORAGE_KEYS,
   DEVICE_STORAGE_KEYS,
+  IDLE_AUTO_SYNC_DELAY_MS,
   CloudSyncState,
   FullStoreState,
   PosDeviceRecord,
@@ -62,9 +63,12 @@ import {
   getOrCreateLocalDeviceIdentity,
   createCanonicalStateSignature,
   hasImportedCatalogBaseline,
+  hasPendingCloudPush,
   isUntouchedDefaultSimulation,
   isCloudConfigured,
   getLastSyncTime,
+  setPendingCloudPush,
+  shouldRunIdleAutoSync,
   syncTargetedCloudDelta,
   syncFullStoreStateToCloud,
   fetchStoreStateFromCloud,
@@ -440,9 +444,12 @@ export default function App() {
     parkedCarts,
   ]);
 
-  // Track whether a local mutation is currently pushing or a cloud pull is in-flight
-  const isPushingRef = useRef<boolean>(false);
+  // Track in-flight pushes, local mutation version, and user inactivity ("untouch") timestamps
+  const activePushCountRef = useRef<number>(0);
+  const localMutationVersionRef = useRef<number>(0);
   const isSyncingRef = useRef<boolean>(false);
+  const lastUserActivityAtRef = useRef<number>(Date.now());
+  const lastCloudSyncAtRef = useRef<number>(0);
   const lastSavedProductsRef = useRef<Product[]>(products);
 
   // Active Checkout Cart State
@@ -690,8 +697,10 @@ export default function App() {
   };
 
   /**
-   * 2a. Fast Targeted Write Pipeline: Optimistic UI (0ms L1 Commit) + Google Apps Script Delta Push
-   * Writes ONLY the changed item(s) to Google Sheets without sending all 17,016 products.
+   * 2a. Fast Targeted Write Pipeline: Optimistic UI (0ms L1 Commit) + Immediate Auto-Sync Push
+   * Writes ONLY the changed item(s) to Google Sheets immediately whenever anything changes
+   * (new/completed sale, voiding sale/Utang, adding/editing/deleting/restocking a product, etc.).
+   * If a prior offline edit was queued, flushes the full compact delta so no changes are ever lost.
    */
   const saveDeltaToCloud = useCallback(
     async (
@@ -703,6 +712,8 @@ export default function App() {
         ...nextPartial,
       };
       latestStoreRef.current = nextState;
+      localMutationVersionRef.current += 1;
+      lastUserActivityAtRef.current = Date.now();
 
       // Synchronous L1 Commit (0ms latency)
       if (nextPartial.settings !== undefined) setSettings(nextPartial.settings);
@@ -742,23 +753,38 @@ export default function App() {
       }
 
       if (!isCloudConfigured()) {
+        setPendingCloudPush(true);
         setCloudSyncState('UNCONFIGURED');
         return;
       }
 
-      isPushingRef.current = true;
+      const needsFullFlush = hasPendingCloudPush();
+      activePushCountRef.current += 1;
       setCloudSyncState('SYNCING');
+      let pushSucceeded = false;
       try {
-        await syncTargetedCloudDelta({
-          ...delta,
-          settings: nextState.settings,
-        });
-        setCloudSyncState('CLOUD_SAVED');
-        setLastSavedTime(formatCurrentTimeShort());
+        if (needsFullFlush) {
+          await syncFullStoreStateToCloud(nextState);
+        } else {
+          await syncTargetedCloudDelta({
+            ...delta,
+            settings: nextState.settings,
+          });
+        }
+        pushSucceeded = true;
       } catch {
+        setPendingCloudPush(true);
         setCloudSyncState('OFFLINE');
       } finally {
-        isPushingRef.current = false;
+        activePushCountRef.current = Math.max(0, activePushCountRef.current - 1);
+        if (pushSucceeded) {
+          lastCloudSyncAtRef.current = Date.now();
+          if (activePushCountRef.current === 0) {
+            setPendingCloudPush(false);
+            setCloudSyncState('CLOUD_SAVED');
+            setLastSavedTime(formatCurrentTimeShort());
+          }
+        }
       }
     },
     []
@@ -775,6 +801,8 @@ export default function App() {
         ...nextPartial,
       };
       latestStoreRef.current = nextState;
+      localMutationVersionRef.current += 1;
+      lastUserActivityAtRef.current = Date.now();
 
       // Synchronous L1 Commit (0ms latency)
       if (nextPartial.settings !== undefined) setSettings(nextPartial.settings);
@@ -799,20 +827,30 @@ export default function App() {
       }
 
       if (!isCloudConfigured()) {
+        setPendingCloudPush(true);
         setCloudSyncState('UNCONFIGURED');
         return;
       }
 
-      isPushingRef.current = true;
+      activePushCountRef.current += 1;
       setCloudSyncState('SYNCING');
+      let pushSucceeded = false;
       try {
         await syncFullStoreStateToCloud(nextState);
-        setCloudSyncState('CLOUD_SAVED');
-        setLastSavedTime(formatCurrentTimeShort());
+        pushSucceeded = true;
       } catch {
+        setPendingCloudPush(true);
         setCloudSyncState('OFFLINE');
       } finally {
-        isPushingRef.current = false;
+        activePushCountRef.current = Math.max(0, activePushCountRef.current - 1);
+        if (pushSucceeded) {
+          lastCloudSyncAtRef.current = Date.now();
+          if (activePushCountRef.current === 0) {
+            setPendingCloudPush(false);
+            setCloudSyncState('CLOUD_SAVED');
+            setLastSavedTime(formatCurrentTimeShort());
+          }
+        }
       }
     },
     []
@@ -820,8 +858,10 @@ export default function App() {
 
   /**
    * 3. Read & Reconciliation Pipeline (syncWithCloud)
-   * Pulls operational data + compact catalog delta + devices from Google Apps Script Web App.
-   * Implements Empty-Overwrite Guard, Unpushed Local Customization Guard, and Deep-Equality Diffing.
+   * Flushes any queued offline changes first, then pulls operational data + compact catalog
+   * delta + devices from Google Apps Script Web App.
+   * Implements Empty-Overwrite Guard, Unpushed Local Customization Guard, Stale-Pull Guard,
+   * and Deep-Equality Diffing.
    */
   const syncWithCloud = useCallback(
     async (silent = true) => {
@@ -829,16 +869,37 @@ export default function App() {
         setCloudSyncState('UNCONFIGURED');
         return;
       }
-      if (isPushingRef.current || isSyncingRef.current) return;
+      if (activePushCountRef.current > 0 || isSyncingRef.current) return;
       isSyncingRef.current = true;
       if (!silent) {
         setCloudSyncState('SYNCING');
       }
 
       try {
+        // Guard 0: If local edits failed to push earlier (offline), push them before pulling
+        if (hasPendingCloudPush()) {
+          await syncFullStoreStateToCloud(latestStoreRef.current);
+          setPendingCloudPush(false);
+          lastCloudSyncAtRef.current = Date.now();
+          setCloudSyncState('CLOUD_SAVED');
+          setLastSavedTime(formatCurrentTimeShort());
+          if (!silent) {
+            showQuickNotice('Synced pending local changes to Google Sheets Cloud!');
+          }
+          return;
+        }
+
+        const versionBeforeFetch = localMutationVersionRef.current;
         const currentLocal = latestStoreRef.current;
         const remote = await fetchStoreStateFromCloud();
-        if (isPushingRef.current) return;
+
+        // Abort applying remote pull if user made a local change while the fetch was in flight
+        if (
+          activePushCountRef.current > 0 ||
+          localMutationVersionRef.current !== versionBeforeFetch
+        ) {
+          return;
+        }
 
         // Reconcile registered devices list (for Owner Confirmation Banner & Settings)
         if (remote.devices.length > 0) {
@@ -848,6 +909,8 @@ export default function App() {
         // Guard 1: Empty-Overwrite Guard (brand new Google Sheet receives this device's data)
         if (remote.isEmpty) {
           await syncFullStoreStateToCloud(currentLocal);
+          setPendingCloudPush(false);
+          lastCloudSyncAtRef.current = Date.now();
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
@@ -858,6 +921,8 @@ export default function App() {
         const remoteIsUntouchedDefault = isUntouchedDefaultSimulation(remote.state);
         if (localIsCustomized && remoteIsUntouchedDefault) {
           await syncFullStoreStateToCloud(currentLocal);
+          setPendingCloudPush(false);
+          lastCloudSyncAtRef.current = Date.now();
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
@@ -886,6 +951,7 @@ export default function App() {
           }
         }
 
+        lastCloudSyncAtRef.current = Date.now();
         setCloudSyncState('CLOUD_SAVED');
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
@@ -897,16 +963,17 @@ export default function App() {
     [applyCloudDevicesList, showQuickNotice]
   );
 
-  // Continuous background auto-sync (modeled on managing-apartment.github.io):
-  // 1. Initial load
-  // 2. Tab focus / visibility change (throttled to 15s)
-  // 3. Browser online event listener
-  // 4. Cross-tab localStorage listener (same device)
-  // 5. Background poll every 25 seconds when tab is visible & Google Apps Script URL is configured
+  // Automatic Cloud Sync Lifecycle:
+  // 1. Immediate push on every local change (sales, voids, product add/edit/delete/restock, Utang, shifts, settings)
+  // 2. Initial load pull on unlock
+  // 3. Idle ("untouch") auto-sync every 2.5 minutes of no user touch/click/key activity
+  // 4. Tab focus / visibility return (throttled to 30s) & browser online reconnection
+  // 5. Cross-tab localStorage listener (same device)
   useEffect(() => {
     if (deviceAccessState !== 'APPROVED') return;
 
     let lastFocusSyncAt = Date.now();
+    lastUserActivityAtRef.current = Date.now();
 
     if (isCloudConfigured()) {
       void syncWithCloud(true);
@@ -914,10 +981,14 @@ export default function App() {
       setCloudSyncState('UNCONFIGURED');
     }
 
+    const markUserActivity = () => {
+      lastUserActivityAtRef.current = Date.now();
+    };
+
     const triggerThrottledSync = () => {
       if (!isCloudConfigured()) return;
       const now = Date.now();
-      if (now - lastFocusSyncAt < 15000) return;
+      if (now - lastFocusSyncAt < 30_000) return;
       lastFocusSyncAt = now;
       void syncWithCloud(true);
     };
@@ -981,23 +1052,40 @@ export default function App() {
       }
     };
 
+    window.addEventListener('pointerdown', markUserActivity, { passive: true });
+    window.addEventListener('keydown', markUserActivity, { passive: true });
+    window.addEventListener('touchstart', markUserActivity, { passive: true });
+    window.addEventListener('wheel', markUserActivity, { passive: true });
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('online', handleOnline);
     window.addEventListener('storage', handleStorageEvent);
 
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && isCloudConfigured()) {
+    // Check every 15s whether the device has been untouched for 2.5 minutes (150s)
+    const idleInterval = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || !isCloudConfigured()) return;
+      if (
+        shouldRunIdleAutoSync({
+          now: Date.now(),
+          lastActivityAt: lastUserActivityAtRef.current,
+          lastSyncAt: lastCloudSyncAtRef.current,
+          idleDelayMs: IDLE_AUTO_SYNC_DELAY_MS,
+        })
+      ) {
         void syncWithCloud(true);
       }
-    }, 25000);
+    }, 15_000);
 
     return () => {
+      window.removeEventListener('pointerdown', markUserActivity);
+      window.removeEventListener('keydown', markUserActivity);
+      window.removeEventListener('touchstart', markUserActivity);
+      window.removeEventListener('wheel', markUserActivity);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('storage', handleStorageEvent);
-      window.clearInterval(interval);
+      window.clearInterval(idleInterval);
     };
   }, [deviceAccessState, syncWithCloud]);
 

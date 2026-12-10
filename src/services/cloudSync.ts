@@ -22,9 +22,16 @@ export type CloudSyncState =
   | 'OFFLINE'
   | 'ERROR';
 
+export const DEFAULT_CLOUD_API_URL =
+  'https://script.google.com/macros/s/AKfycbyk91b0sGwZ9d1cs7Qx0S1ZPO_dQnJuaACAvTnr5fn_TBx0UZZj2qIMKi2-L8SBU5uX-g/exec';
+
+export const IDLE_AUTO_SYNC_DELAY_MS = 150_000; // 2.5 minutes of inactivity (untouched)
+
 export const CLOUD_STORAGE_KEYS = {
   CLOUD_API_URL: 'fgs_pos_cloud_api_url_v1',
   LEGACY_GAS_WEBHOOK_URL: 'fgs_pos_gas_webhook_url_v1',
+  CLOUD_DISABLED: 'fgs_pos_cloud_disabled_v1',
+  PENDING_PUSH: 'fgs_pos_pending_cloud_push_v1',
   LAST_SYNC: 'fgs_pos_last_sync_v1',
   LOCAL_CUSTOMIZED: 'fgs_pos_local_customized_v1',
   CATALOG_BASELINE_V10: 'fgs_pos_catalog_part14_18_17016_v10_done',
@@ -149,19 +156,53 @@ export function getOrCreateLocalDeviceIdentity(): {
   };
 }
 
+/**
+ * Pure URL resolver: automatically falls back to the built-in store Google Apps Script URL
+ * on every new device unless the user explicitly enabled Local Mode (cloud disabled).
+ */
+export function resolveCloudApiUrl(
+  storedPrimary: string | null | undefined,
+  storedLegacy: string | null | undefined,
+  isDisabled: boolean
+): string {
+  if (isDisabled) return '';
+  const primary = String(storedPrimary || '').trim();
+  if (primary) return primary;
+  const legacy = String(storedLegacy || '').trim();
+  if (legacy) return legacy;
+  return DEFAULT_CLOUD_API_URL;
+}
+
+/**
+ * Pure idle-sync decision rule: triggers auto-sync once the device has been untouched
+ * for at least `idleDelayMs` (default 2.5 minutes) AND at least `idleDelayMs` have elapsed
+ * since the previous sync, so active checkout/typing is never interrupted.
+ */
+export function shouldRunIdleAutoSync(params: {
+  now: number;
+  lastActivityAt: number;
+  lastSyncAt: number;
+  idleDelayMs?: number;
+}): boolean {
+  const delay = params.idleDelayMs ?? IDLE_AUTO_SYNC_DELAY_MS;
+  const untouchedFor = params.now - params.lastActivityAt;
+  const sinceLastSync = params.now - params.lastSyncAt;
+  return untouchedFor >= delay && sinceLastSync >= delay;
+}
+
 export function getStoredApiUrl(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_CLOUD_API_URL;
   try {
-    const primary = (localStorage.getItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL) || '').trim();
-    if (primary) return primary;
-    const legacy = (localStorage.getItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL) || '').trim();
-    if (legacy) {
-      localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL, legacy);
-      return legacy;
+    const isDisabled = localStorage.getItem(CLOUD_STORAGE_KEYS.CLOUD_DISABLED) === 'true';
+    const primary = localStorage.getItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL);
+    const legacy = localStorage.getItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL);
+    const resolved = resolveCloudApiUrl(primary, legacy, isDisabled);
+    if (!isDisabled && !primary && resolved) {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL, resolved);
     }
-    return '';
+    return resolved;
   } catch {
-    return '';
+    return DEFAULT_CLOUD_API_URL;
   }
 }
 
@@ -170,14 +211,43 @@ export function setStoredApiUrl(url: string): void {
   const cleaned = url.trim();
   try {
     if (cleaned) {
+      localStorage.removeItem(CLOUD_STORAGE_KEYS.CLOUD_DISABLED);
       localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL, cleaned);
       localStorage.setItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL, cleaned);
     } else {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.CLOUD_DISABLED, 'true');
       localStorage.removeItem(CLOUD_STORAGE_KEYS.CLOUD_API_URL);
       localStorage.removeItem(CLOUD_STORAGE_KEYS.LEGACY_GAS_WEBHOOK_URL);
     }
   } catch {
     // ignore storage errors
+  }
+}
+
+export function resetApiUrlToDefault(): string {
+  setStoredApiUrl(DEFAULT_CLOUD_API_URL);
+  return DEFAULT_CLOUD_API_URL;
+}
+
+export function hasPendingCloudPush(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(CLOUD_STORAGE_KEYS.PENDING_PUSH) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setPendingCloudPush(pending: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (pending) {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.PENDING_PUSH, 'true');
+    } else {
+      localStorage.removeItem(CLOUD_STORAGE_KEYS.PENDING_PUSH);
+    }
+  } catch {
+    // ignore
   }
 }
 
