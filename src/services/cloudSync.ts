@@ -37,10 +37,18 @@ export const SHARED_STORE_OWNER_ID = 'four_gifts_store_main';
 
 export const CLOUD_STORAGE_KEYS = {
   LAST_SYNC: 'fgs_pos_last_sync_v1',
+  LAST_CLOUD_PULSE_MS: 'fgs_pos_last_cloud_pulse_ms_v1',
   LOCAL_CUSTOMIZED: 'fgs_pos_local_customized_v1',
   GAS_WEBHOOK_URL: 'fgs_pos_gas_webhook_url_v1',
   CATALOG_BASELINE_V2: 'fgs_pos_catalog_csv122_v2_done',
   CATALOG_BASELINE_V3: 'fgs_pos_catalog_part1_1147_v3_done',
+  CATALOG_BASELINE_V4: 'fgs_pos_catalog_part2_2147_v4_done',
+  CATALOG_BASELINE_V5: 'fgs_pos_catalog_part3_4_4147_v5_done',
+  CATALOG_BASELINE_V6: 'fgs_pos_catalog_part5_6_6147_v6_done',
+  CATALOG_BASELINE_V7: 'fgs_pos_catalog_part7_8_8147_v7_done',
+  CATALOG_BASELINE_V8: 'fgs_pos_catalog_part9_10_10147_v8_done',
+  CATALOG_BASELINE_V9: 'fgs_pos_catalog_part11_13_13147_v9_done',
+  CATALOG_BASELINE_V10: 'fgs_pos_catalog_part14_18_17016_v10_done',
 };
 
 export const DEVICE_STORAGE_KEYS = {
@@ -261,7 +269,7 @@ export function createCanonicalStateSignature(state: FullStoreState): string {
         sellingPrice: Number(p.sellingPrice || 0),
         stock: Number(p.stock || 0),
       }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     sales: [...state.sales]
       .map((s) => ({
         id: sanitizeSafeId(s.id, 100),
@@ -769,6 +777,121 @@ async function pushToGoogleAppsScriptWebhook(state: FullStoreState): Promise<voi
  */
 let activeSaveChain: Promise<void> = Promise.resolve();
 
+export interface TargetedCloudDelta {
+  settings: StoreSettings;
+  upsertProducts?: Product[];
+  deleteProductIds?: string[];
+  upsertSales?: SaleTransaction[];
+  upsertUtangPayments?: UtangPaymentTransaction[];
+  upsertShifts?: DailyShiftRecord[];
+  upsertAdjustments?: CashDrawerAdjustment[];
+  deleteAdjustmentIds?: string[];
+  upsertParkedCarts?: ParkedCart[];
+  deleteParkedCartIds?: string[];
+}
+
+/**
+ * Lightweight 1-document check against `pos_settings/{uid}.updatedAt`
+ * so polling and focus checks avoid re-downloading 17,000+ products when nothing changed.
+ */
+export async function fetchCloudPulseTimestampMs(
+  uid: string
+): Promise<number | null> {
+  const settingsRef = doc(db, 'pos_settings', uid);
+  const snap = await fetchDocFresh(settingsRef);
+  if (!snap.exists()) return null;
+  const d = snap.data() as Record<string, unknown>;
+  const ts = d.updatedAt as { toMillis?: () => number; toDate?: () => Date } | undefined;
+  if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+  if (ts && typeof ts.toDate === 'function') return ts.toDate().getTime();
+  return null;
+}
+
+/**
+ * Fast Targeted Write Pipeline for routine POS actions (add/edit/restock/delete product,
+ * complete/void sale, Utang payment, shift, adjustment, parked cart, settings).
+ * Writes ONLY the changed document(s) + touches `pos_settings/{uid}.updatedAt` without reading 17,000+ products.
+ */
+export function syncTargetedCloudDelta(
+  uid: string,
+  delta: TargetedCloudDelta
+): Promise<number | null> {
+  let resultPulseMs: number | null = null;
+  const runDelta = async () => {
+    const ops: Array<Promise<void>> = [];
+
+    if (delta.upsertProducts?.length) {
+      for (const p of delta.upsertProducts) {
+        ops.push(saveProductToCloud(uid, p));
+      }
+    }
+    if (delta.deleteProductIds?.length) {
+      for (const id of delta.deleteProductIds) {
+        ops.push(deleteProductFromCloud(uid, id));
+      }
+    }
+    if (delta.upsertSales?.length) {
+      for (const s of delta.upsertSales) {
+        ops.push(saveSaleToCloud(uid, s));
+      }
+    }
+    if (delta.upsertUtangPayments?.length) {
+      for (const u of delta.upsertUtangPayments) {
+        ops.push(saveUtangPaymentToCloud(uid, u));
+      }
+    }
+    if (delta.upsertShifts?.length) {
+      for (const sh of delta.upsertShifts) {
+        ops.push(saveShiftToCloud(uid, sh));
+      }
+    }
+    if (delta.upsertAdjustments?.length) {
+      for (const adj of delta.upsertAdjustments) {
+        ops.push(saveAdjustmentToCloud(uid, adj));
+      }
+    }
+    if (delta.deleteAdjustmentIds?.length) {
+      for (const id of delta.deleteAdjustmentIds) {
+        ops.push(deleteAdjustmentFromCloud(uid, id));
+      }
+    }
+    if (delta.upsertParkedCarts?.length) {
+      for (const pk of delta.upsertParkedCarts) {
+        ops.push(saveParkedCartToCloud(uid, pk));
+      }
+    }
+    if (delta.deleteParkedCartIds?.length) {
+      for (const id of delta.deleteParkedCartIds) {
+        ops.push(deleteParkedCartFromCloud(uid, id));
+      }
+    }
+
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
+
+    // Touch settings updatedAt last to pulse other connected devices
+    await saveSettingsToCloud(uid, delta.settings);
+    resultPulseMs = await fetchCloudPulseTimestampMs(uid);
+
+    const nowIso = new Date().toISOString();
+    try {
+      localStorage.setItem(CLOUD_STORAGE_KEYS.LAST_SYNC, nowIso);
+      if (resultPulseMs !== null) {
+        localStorage.setItem(
+          CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+          String(resultPulseMs)
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  activeSaveChain = activeSaveChain.then(runDelta, runDelta);
+  return activeSaveChain.then(() => resultPulseMs);
+}
+
 export function syncFullStoreStateToCloud(
   uid: string,
   state: FullStoreState,
@@ -1038,7 +1161,11 @@ export function syncFullStoreStateToCloud(
  */
 export async function fetchStoreStateFromCloud(
   uid: string
-): Promise<{ isEmpty: boolean; state: FullStoreState }> {
+): Promise<{
+  isEmpty: boolean;
+  settingsUpdatedAtMs: number | null;
+  state: FullStoreState;
+}> {
   const settingsRef = doc(db, 'pos_settings', uid);
   const [
     settingsSnap,
@@ -1066,6 +1193,13 @@ export async function fetchStoreStateFromCloud(
     shiftsSnap.empty;
 
   const sData = settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : {};
+  const sUpdatedTs = sData.updatedAt as { toMillis?: () => number; toDate?: () => Date } | undefined;
+  const settingsUpdatedAtMs =
+    sUpdatedTs && typeof sUpdatedTs.toMillis === 'function'
+      ? sUpdatedTs.toMillis()
+      : sUpdatedTs && typeof sUpdatedTs.toDate === 'function'
+      ? sUpdatedTs.toDate().getTime()
+      : null;
   const settings: StoreSettings = {
     storeName: String(sData.storeName || 'FOUR GIFTS STORE'),
     subtitle: String(sData.subtitle ?? 'Gifts, Wrappers, Toys & Everyday Essentials'),
@@ -1092,7 +1226,7 @@ export async function fetchStoreStateFromCloud(
         updatedAt: ts && typeof ts.toDate === 'function' ? ts.toDate().toISOString() : '2026-01-01T00:00:00.000Z',
       };
     })
-    .sort((a, b) => a.barcode.localeCompare(b.barcode));
+    .sort((a, b) => (a.barcode < b.barcode ? -1 : a.barcode > b.barcode ? 1 : 0));
 
   const sales: SaleTransaction[] = salesSnap.docs
     .map((docSnap) => {
@@ -1237,6 +1371,7 @@ export async function fetchStoreStateFromCloud(
 
   return {
     isEmpty,
+    settingsUpdatedAtMs,
     state: {
       settings,
       products,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Barcode,
   Plus,
@@ -162,6 +162,22 @@ export const CartPage: React.FC<CartPageProps> = ({
     setShowDropdown(false);
   };
 
+  const deferredSkuQuery = useDeferredValue(skuQuery);
+
+  const barcodeLookupMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (let i = 0; i < products.length; i++) {
+      const bc = (products[i].barcode || '').trim().toLowerCase();
+      if (bc && !map.has(bc)) map.set(bc, products[i]);
+    }
+    return map;
+  }, [products]);
+
+  const cartSearchIndexRef = useRef<{
+    source: Product[] | null;
+    entries: Array<{ bc: string; nm: string; cat: string; note: string }>;
+  }>({ source: null, entries: [] });
+
   // Global Hardware Barcode Scanner & F9 hotkey listener
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -190,9 +206,7 @@ export const CartPage: React.FC<CartPageProps> = ({
         if (scannerBufferRef.current.chars.length >= 3 && delta < 80) {
           const scannedCode = scannerBufferRef.current.chars.trim();
           scannerBufferRef.current = { chars: '', lastTime: 0 };
-          const exactProduct = products.find(
-            (p) => p.barcode.toLowerCase() === scannedCode.toLowerCase()
-          );
+          const exactProduct = barcodeLookupMap.get(scannedCode.toLowerCase());
           if (exactProduct) {
             e.preventDefault();
             handleSelectOrScanProduct(exactProduct);
@@ -231,32 +245,57 @@ export const CartPage: React.FC<CartPageProps> = ({
   }, [allCigaretteProducts, cigTapFilter]);
 
   const matchingProducts = useMemo(() => {
-    const q = skuQuery.trim().toLowerCase();
+    const q = deferredSkuQuery.trim().toLowerCase();
     if (!q) return [];
-    const scored: Array<{ product: Product; score: number }> = [];
-    for (const p of products) {
-      const bc = p.barcode.toLowerCase();
-      const nm = p.name.toLowerCase();
-      const cat = p.category.toLowerCase();
-      const note = (p.note || '').toLowerCase();
 
-      if (bc === q) {
-        scored.push({ product: p, score: 0 });
-      } else if (bc.startsWith(q)) {
-        scored.push({ product: p, score: 1 });
-      } else if (nm.startsWith(q)) {
-        scored.push({ product: p, score: 2 });
-      } else if (nm.includes(q)) {
-        scored.push({ product: p, score: 3 });
-      } else if (bc.includes(q) || note.includes(q)) {
-        scored.push({ product: p, score: 4 });
-      } else if (cat.includes(q)) {
-        scored.push({ product: p, score: 5 });
+    // Fast exact barcode check first
+    const exactMatch = barcodeLookupMap.get(q);
+
+    let entries = cartSearchIndexRef.current.entries;
+    if (cartSearchIndexRef.current.source !== products) {
+      entries = new Array(products.length);
+      for (let i = 0; i < products.length; i++) {
+        const p = products[i];
+        entries[i] = {
+          bc: (p.barcode || '').toLowerCase(),
+          nm: (p.name || '').toLowerCase(),
+          cat: (p.category || '').toLowerCase(),
+          note: (p.note || '').toLowerCase(),
+        };
+      }
+      cartSearchIndexRef.current = { source: products, entries };
+    }
+
+    const buckets: Product[][] = [[], [], [], [], [], []];
+    if (exactMatch) buckets[0].push(exactMatch);
+
+    for (let i = 0; i < products.length; i++) {
+      const p = products[i];
+      if (exactMatch && p.id === exactMatch.id) continue;
+      const e = entries[i];
+      if (e.bc === q) {
+        buckets[0].push(p);
+      } else if (e.bc.startsWith(q)) {
+        if (buckets[1].length < 8) buckets[1].push(p);
+      } else if (e.nm.startsWith(q)) {
+        if (buckets[2].length < 8) buckets[2].push(p);
+      } else if (e.nm.includes(q)) {
+        if (buckets[3].length < 8) buckets[3].push(p);
+      } else if (e.bc.includes(q) || e.note.includes(q)) {
+        if (buckets[4].length < 8) buckets[4].push(p);
+      } else if (e.cat.includes(q)) {
+        if (buckets[5].length < 8) buckets[5].push(p);
       }
     }
-    scored.sort((a, b) => a.score - b.score);
-    return scored.slice(0, 8).map((s) => s.product);
-  }, [products, skuQuery]);
+
+    const results: Product[] = [];
+    for (let b = 0; b < buckets.length && results.length < 8; b++) {
+      for (let j = 0; j < buckets[b].length && results.length < 8; j++) {
+        results.push(buckets[b][j]);
+      }
+    }
+    return results;
+  }, [products, deferredSkuQuery, barcodeLookupMap]);
 
   const handleSkuFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -270,10 +309,8 @@ export const CartPage: React.FC<CartPageProps> = ({
 
     const qLower = q.toLowerCase();
 
-    // 1. Exact barcode match first
-    const exactMatch = products.find(
-      (p) => p.barcode.toLowerCase() === qLower
-    );
+    // 1. Exact barcode match first (O(1) map lookup)
+    const exactMatch = barcodeLookupMap.get(qLower);
     if (exactMatch) {
       handleSelectOrScanProduct(exactMatch);
       return;

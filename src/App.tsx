@@ -29,11 +29,13 @@ import {
 import {
   DEFAULT_STORE_SETTINGS,
   INITIAL_PRODUCTS,
+  PAST_POS_PART14_TO_18_PRODUCTS,
   aggregateCustomerUtang,
   calculateCartTotals,
   computeCheckoutSettlement,
   generateReceiptNumber,
   generateSevenDayStoreSimulation,
+  mergeCatalogKeepNewBatch,
   mergeStoreCatalogWithImports,
   normalizeCustomerName,
   roundCurrency,
@@ -62,10 +64,13 @@ import {
   DEVICE_STORAGE_KEYS,
   FullStoreState,
   PosDeviceRecord,
+  TargetedCloudDelta,
   getOrCreateLocalDeviceIdentity,
   createCanonicalStateSignature,
   hasImportedCatalogBaseline,
   isUntouchedDefaultSimulation,
+  fetchCloudPulseTimestampMs,
+  syncTargetedCloudDelta,
   syncFullStoreStateToCloud,
   fetchStoreStateFromCloud,
   subscribeToCloudPulse,
@@ -111,9 +116,118 @@ function saveToStorage(key: string, value: unknown): void {
   }
 }
 
+type CompactProductRow = [
+  string, // id
+  string, // barcode
+  string, // name
+  number, // category index
+  number, // capitalPrice
+  number, // sellingPrice
+  number, // stock
+  string, // note
+  string, // updatedAt
+];
+
+interface CompactProductsPayload {
+  v: 2;
+  cats: string[];
+  rows: CompactProductRow[];
+}
+
+function parseStoredProducts(raw: string | null, fallback: Product[]): Product[] {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return parsed as Product[];
+    }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      (parsed as CompactProductsPayload).v === 2 &&
+      Array.isArray((parsed as CompactProductsPayload).rows)
+    ) {
+      const payload = parsed as CompactProductsPayload;
+      const cats = Array.isArray(payload.cats) ? payload.cats : [];
+      return payload.rows.map((r) => ({
+        id: String(r[0] || ''),
+        barcode: String(r[1] || ''),
+        name: String(r[2] || ''),
+        category: cats[Number(r[3])] || 'General Merchandise',
+        capitalPrice: Number(r[4] || 0),
+        sellingPrice: Number(r[5] || 0),
+        stock: Number(r[6] || 0),
+        note: String(r[7] || ''),
+        updatedAt: String(r[8] || '2026-12-09T00:00:00.000Z'),
+      }));
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function loadProductsFromStorage(fallback: Product[]): Product[] {
+  try {
+    return parseStoredProducts(localStorage.getItem(STORAGE_KEYS.PRODUCTS), fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+function saveProductsToStorage(products: Product[]): void {
+  try {
+    const catIndexMap = new Map<string, number>();
+    const cats: string[] = [];
+    const rows: CompactProductRow[] = products.map((p) => {
+      const cat = p.category || 'General Merchandise';
+      let catIdx = catIndexMap.get(cat);
+      if (catIdx === undefined) {
+        catIdx = cats.length;
+        cats.push(cat);
+        catIndexMap.set(cat, catIdx);
+      }
+      return [
+        p.id,
+        p.barcode,
+        p.name,
+        catIdx,
+        Number(p.capitalPrice || 0),
+        Number(p.sellingPrice || 0),
+        Number(p.stock || 0),
+        p.note || '',
+        p.updatedAt || '',
+      ];
+    });
+    const payload: CompactProductsPayload = { v: 2, cats, rows };
+    localStorage.setItem(STORAGE_KEYS.PRODUCTS, JSON.stringify(payload));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function needsPart14To18Upgrade(list: Product[]): boolean {
+  const ids = new Set(list.map((p) => p.id.toLowerCase()));
+  // Verify representative items across Parts 14–18 exist AND superseded duplicates were replaced
+  if (
+    !ids.has('pos-4800024575586') ||
+    !ids.has('pos-4806507669117') ||
+    !ids.has('pos-7493') ||
+    !ids.has('pos-8666') ||
+    !ids.has('pos-9760') ||
+    !ids.has('pos-4800030270208') ||
+    !ids.has('pos-9588') ||
+    ids.has('pos-28631') ||
+    ids.has('pos-4800361393669')
+  ) {
+    return true;
+  }
+  return !hasImportedCatalogBaseline(list);
+}
+
 function commitL1CacheSynchronously(state: FullStoreState): void {
   saveToStorage(STORAGE_KEYS.SETTINGS, state.settings);
-  saveToStorage(STORAGE_KEYS.PRODUCTS, state.products);
+  saveProductsToStorage(state.products);
   saveToStorage(STORAGE_KEYS.SALES, state.sales);
   saveToStorage(STORAGE_KEYS.UTANG_PAYMENTS, state.utangPayments);
   saveToStorage(STORAGE_KEYS.SHIFTS, state.shifts);
@@ -150,22 +264,23 @@ export default function App() {
 
   // 1. L1 Local Cache State (Optimistic 0ms Latency)
   const [products, setProducts] = useState<Product[]>(() => {
-    const loaded = loadFromStorage<Product[]>(
-      STORAGE_KEYS.PRODUCTS,
-      INITIAL_PRODUCTS
-    );
-    let alreadyMigratedV3 = false;
+    const loaded = loadProductsFromStorage(INITIAL_PRODUCTS);
+    let alreadyMigratedV10 = false;
     try {
-      alreadyMigratedV3 =
-        localStorage.getItem(CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V3) === 'done';
+      alreadyMigratedV10 =
+        localStorage.getItem(CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10) === 'done';
     } catch {
-      alreadyMigratedV3 = false;
+      alreadyMigratedV10 = false;
     }
-    if (!hasImportedCatalogBaseline(loaded) && !alreadyMigratedV3) {
-      const merged = mergeStoreCatalogWithImports(loaded, INITIAL_PRODUCTS);
-      saveToStorage(STORAGE_KEYS.PRODUCTS, merged);
+    if (!alreadyMigratedV10 || needsPart14To18Upgrade(loaded)) {
+      const merged = mergeCatalogKeepNewBatch(
+        loaded,
+        INITIAL_PRODUCTS,
+        PAST_POS_PART14_TO_18_PRODUCTS
+      );
+      saveProductsToStorage(merged);
       try {
-        localStorage.setItem(CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V3, 'done');
+        localStorage.setItem(CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10, 'done');
       } catch {
         // ignore
       }
@@ -273,8 +388,10 @@ export default function App() {
     parkedCarts,
   ]);
 
-  // Track whether a local mutation is currently pushing to prevent background poll from clobbering in-flight write
+  // Track whether a local mutation is currently pushing or a cloud pull is in-flight
   const isPushingRef = useRef<boolean>(false);
+  const isSyncingRef = useRef<boolean>(false);
+  const lastSavedProductsRef = useRef<Product[]>(products);
 
   // Active Checkout Cart State
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -526,7 +643,78 @@ export default function App() {
   };
 
   /**
-   * 2. Write Pipeline: Optimistic UI (0ms L1 Commit) + Immediate Cloud Push (saveAllToCloud)
+   * 2a. Fast Targeted Write Pipeline: Optimistic UI (0ms L1 Commit) + Single-Doc Cloud Delta Push
+   * Used by routine POS actions (edit/add/restock/delete product, sale, void, utang, shift, adjustment, settings)
+   * so saving takes ~150ms without reading 17,000+ products from Firestore.
+   */
+  const saveDeltaToCloud = useCallback(
+    async (
+      nextPartial: Partial<FullStoreState>,
+      delta: Omit<TargetedCloudDelta, 'settings'>
+    ) => {
+      const nextState: FullStoreState = {
+        ...latestStoreRef.current,
+        ...nextPartial,
+      };
+      latestStoreRef.current = nextState;
+
+      // Synchronous L1 Commit (0ms latency)
+      if (nextPartial.settings !== undefined) setSettings(nextPartial.settings);
+      if (nextPartial.products !== undefined) {
+        lastSavedProductsRef.current = nextPartial.products;
+        setProducts(nextPartial.products);
+      }
+      if (nextPartial.sales !== undefined) setSales(nextPartial.sales);
+      if (nextPartial.utangPayments !== undefined)
+        setUtangPayments(nextPartial.utangPayments);
+      if (nextPartial.shifts !== undefined) setShifts(nextPartial.shifts);
+      if (nextPartial.adjustments !== undefined)
+        setAdjustments(nextPartial.adjustments);
+      if (nextPartial.parkedCarts !== undefined)
+        setParkedCarts(nextPartial.parkedCarts);
+
+      // Persist only changed L1 keys synchronously (skip re-serializing 17k products if unchanged!)
+      if (nextPartial.settings !== undefined)
+        saveToStorage(STORAGE_KEYS.SETTINGS, nextState.settings);
+      if (nextPartial.products !== undefined)
+        saveProductsToStorage(nextState.products);
+      if (nextPartial.sales !== undefined)
+        saveToStorage(STORAGE_KEYS.SALES, nextState.sales);
+      if (nextPartial.utangPayments !== undefined)
+        saveToStorage(STORAGE_KEYS.UTANG_PAYMENTS, nextState.utangPayments);
+      if (nextPartial.shifts !== undefined)
+        saveToStorage(STORAGE_KEYS.SHIFTS, nextState.shifts);
+      if (nextPartial.adjustments !== undefined)
+        saveToStorage(STORAGE_KEYS.ADJUSTMENTS, nextState.adjustments);
+      if (nextPartial.parkedCarts !== undefined)
+        saveToStorage(STORAGE_KEYS.PARKED_CARTS, nextState.parkedCarts);
+
+      try {
+        localStorage.setItem(CLOUD_STORAGE_KEYS.LOCAL_CUSTOMIZED, 'true');
+      } catch {
+        // ignore
+      }
+
+      isPushingRef.current = true;
+      setCloudSyncState('SYNCING');
+      try {
+        await syncTargetedCloudDelta(SHARED_STORE_OWNER_ID, {
+          ...delta,
+          settings: nextState.settings,
+        });
+        setCloudSyncState('CLOUD_SAVED');
+        setLastSavedTime(formatCurrentTimeShort());
+      } catch {
+        setCloudSyncState('ERROR');
+      } finally {
+        isPushingRef.current = false;
+      }
+    },
+    []
+  );
+
+  /**
+   * 2b. Full Store Write Pipeline (Bulk CSV Import, Backup Restore, Manual Push, Initial Migration)
    */
   const saveAllToCloud = useCallback(
     async (nextPartial: Partial<FullStoreState>) => {
@@ -538,7 +726,10 @@ export default function App() {
 
       // Synchronous L1 Commit (0ms latency)
       if (nextPartial.settings !== undefined) setSettings(nextPartial.settings);
-      if (nextPartial.products !== undefined) setProducts(nextPartial.products);
+      if (nextPartial.products !== undefined) {
+        lastSavedProductsRef.current = nextPartial.products;
+        setProducts(nextPartial.products);
+      }
       if (nextPartial.sales !== undefined) setSales(nextPartial.sales);
       if (nextPartial.utangPayments !== undefined)
         setUtangPayments(nextPartial.utangPayments);
@@ -560,6 +751,17 @@ export default function App() {
       setCloudSyncState('SYNCING');
       try {
         await syncFullStoreStateToCloud(SHARED_STORE_OWNER_ID, nextState, true);
+        const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
+        if (pulseMs !== null) {
+          try {
+            localStorage.setItem(
+              CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+              String(pulseMs)
+            );
+          } catch {
+            // ignore
+          }
+        }
         setCloudSyncState('CLOUD_SAVED');
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
@@ -574,22 +776,57 @@ export default function App() {
   /**
    * 3. Read & Reconciliation Pipeline (syncWithCloud)
    * Implements:
-   * - Empty-Overwrite Guard (pushes local state UP if remote cloud is empty)
-   * - Unpushed Local Customization Guard (if local PC has customized data while remote only has default sample simulation, pushes local PC state UP)
-   * - Deep-Equality Diffing (JSON.stringify canonical comparison)
+   * - 1-Doc Pulse Check (reads only pos_settings/{uid}.updatedAt so idle polls never download 17,000+ products)
+   * - Empty-Overwrite Guard & Unpushed Local Customization Guard
+   * - Guard 3 V10 Catalog Upgrade (only writes when Firestore actually needs V10 upgrade)
+   * - Deep-Equality Diffing
    */
   const syncWithCloud = useCallback(
-    async (silent = true) => {
-      if (isPushingRef.current) return;
+    async (silent = true, forceFullPull = false) => {
+      if (isPushingRef.current || isSyncingRef.current) return;
+      isSyncingRef.current = true;
       if (!silent) {
         setCloudSyncState('SYNCING');
       }
 
       try {
+        const currentLocal = latestStoreRef.current;
+
+        // Fast 1-Document Pulse Gate: skip downloading 17,000+ products if nothing changed in Cloud
+        if (!forceFullPull) {
+          let lastPulseMs = 0;
+          let cloudV10Done = false;
+          try {
+            lastPulseMs = Number(
+              localStorage.getItem(CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS) || '0'
+            );
+            cloudV10Done =
+              localStorage.getItem(
+                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`
+              ) === 'done';
+          } catch {
+            lastPulseMs = 0;
+            cloudV10Done = false;
+          }
+
+          if (
+            lastPulseMs > 0 &&
+            cloudV10Done &&
+            !needsPart14To18Upgrade(currentLocal.products)
+          ) {
+            const remotePulseMs = await fetchCloudPulseTimestampMs(
+              SHARED_STORE_OWNER_ID
+            );
+            if (remotePulseMs !== null && remotePulseMs === lastPulseMs) {
+              setCloudSyncState('CLOUD_SAVED');
+              setLastSavedTime(formatCurrentTimeShort());
+              return;
+            }
+          }
+        }
+
         const remote = await fetchStoreStateFromCloud(SHARED_STORE_OWNER_ID);
         if (isPushingRef.current) return;
-
-        const currentLocal = latestStoreRef.current;
 
         // Guard 1: Empty-Overwrite Guard
         if (
@@ -603,13 +840,23 @@ export default function App() {
             currentLocal,
             true
           );
+          const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
+          if (pulseMs !== null) {
+            try {
+              localStorage.setItem(
+                CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+                String(pulseMs)
+              );
+            } catch {
+              // ignore
+            }
+          }
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
         }
 
         // Guard 2: Unpushed Local Customization Guard
-        // If this PC already has user-modified products/sales in localStorage while the cloud still holds the untouched default simulation, push this PC's state UP!
         const localIsCustomized = !isUntouchedDefaultSimulation(currentLocal);
         const remoteIsUntouchedDefault = isUntouchedDefaultSimulation(
           remote.state
@@ -620,37 +867,36 @@ export default function App() {
             currentLocal,
             true
           );
+          const pulseMs = await fetchCloudPulseTimestampMs(SHARED_STORE_OWNER_ID);
+          if (pulseMs !== null) {
+            try {
+              localStorage.setItem(
+                CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+                String(pulseMs)
+              );
+            } catch {
+              // ignore
+            }
+          }
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
           return;
         }
 
         // Guard 3: Complete Past POS & Cigarettes Catalog Migration into Cloud Store
-        // Preserves existing live store products (e.g. Camel Yellow, Wilkins, Sumo) and all sales/utang,
-        // while merging all 1,122 imported Past POS spreadsheet items + 25 Cigarette stick/pack items once across all devices.
-        let cloudV3Done = false;
-        try {
-          cloudV3Done =
-            localStorage.getItem(
-              `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V3}_cloud`
-            ) === 'done';
-        } catch {
-          cloudV3Done = false;
-        }
-        if (
-          !hasImportedCatalogBaseline(remote.state.products) &&
-          (!cloudV3Done ||
-            !remote.state.products.some((p) => p.id === 'pos-000000'))
-        ) {
-          const upgradedProducts = mergeStoreCatalogWithImports(
+        // Only runs syncFullStoreStateToCloud if Firestore ACTUALLY still needs Parts 14–18!
+        if (needsPart14To18Upgrade(remote.state.products)) {
+          const upgradedProducts = mergeCatalogKeepNewBatch(
             remote.state.products,
-            INITIAL_PRODUCTS
+            INITIAL_PRODUCTS,
+            PAST_POS_PART14_TO_18_PRODUCTS
           );
           const upgradedRemote: FullStoreState = {
             ...remote.state,
             products: upgradedProducts,
           };
           latestStoreRef.current = upgradedRemote;
+          lastSavedProductsRef.current = upgradedRemote.products;
           setSettings(upgradedRemote.settings);
           setProducts(upgradedRemote.products);
           setSales(upgradedRemote.sales);
@@ -667,11 +913,20 @@ export default function App() {
               upgradedRemote,
               true
             );
+            const pulseMs = await fetchCloudPulseTimestampMs(
+              SHARED_STORE_OWNER_ID
+            );
             try {
               localStorage.setItem(
-                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V3}_cloud`,
+                `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
                 'done'
               );
+              if (pulseMs !== null) {
+                localStorage.setItem(
+                  CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+                  String(pulseMs)
+                );
+              }
             } catch {
               // ignore
             }
@@ -680,8 +935,26 @@ export default function App() {
           }
           setCloudSyncState('CLOUD_SAVED');
           setLastSavedTime(formatCurrentTimeShort());
-          showQuickNotice('Imported Past POS Part 1 inventory (1,147 items) to Cloud');
+          showQuickNotice(
+            `Imported Past POS Parts 14–18 inventory (${upgradedProducts.length.toLocaleString('en-US')} items, duplicates updated) to Cloud`
+          );
           return;
+        }
+
+        // Cloud already has V10 — record flags immediately so future loads skip full pulls
+        try {
+          localStorage.setItem(
+            `${CLOUD_STORAGE_KEYS.CATALOG_BASELINE_V10}_cloud`,
+            'done'
+          );
+          if (remote.settingsUpdatedAtMs !== null) {
+            localStorage.setItem(
+              CLOUD_STORAGE_KEYS.LAST_CLOUD_PULSE_MS,
+              String(remote.settingsUpdatedAtMs)
+            );
+          }
+        } catch {
+          // ignore
         }
 
         // Deep-Equality Diffing (JSON.stringify canonical comparison)
@@ -711,6 +984,7 @@ export default function App() {
           };
 
           latestStoreRef.current = normalizedRemote;
+          lastSavedProductsRef.current = normalizedRemote.products;
           setSettings(normalizedRemote.settings);
           setProducts(normalizedRemote.products);
           setSales(normalizedRemote.sales);
@@ -736,12 +1010,14 @@ export default function App() {
         setLastSavedTime(formatCurrentTimeShort());
       } catch {
         setCloudSyncState('ERROR');
+      } finally {
+        isSyncingRef.current = false;
       }
     },
     [showQuickNotice]
   );
 
-  // Trigger 1 (Cold Boot Mount), Trigger 2 (20s Periodic Polling + Real-Time Pulse),
+  // Trigger 1 (Cold Boot Mount), Trigger 2 (30s Lightweight Pulse Poll + Real-Time Pulse),
   // Trigger 3 (Window Focus & Visibility Change), Trigger 4 (Cross-Tab Storage Listener)
   useEffect(() => {
     if (deviceAccessState !== 'APPROVED') return;
@@ -754,10 +1030,10 @@ export default function App() {
       void syncWithCloud(true);
     });
 
-    // 2b. Periodic Polling Loop (every 20 seconds while tab is open)
+    // 2b. Lightweight 1-Doc Pulse Polling Loop (every 30 seconds while tab is open)
     const pollInterval = window.setInterval(() => {
       void syncWithCloud(true);
-    }, 20000);
+    }, 30000);
 
     // 3. Window Focus & Visibility Change Listener
     const handleFocus = () => {
@@ -776,7 +1052,7 @@ export default function App() {
       if (!e.key) return;
       if (e.key === STORAGE_KEYS.PRODUCTS && e.newValue) {
         try {
-          setProducts(JSON.parse(e.newValue));
+          setProducts(parseStoredProducts(e.newValue, latestStoreRef.current.products));
         } catch {
           // ignore
         }
@@ -829,9 +1105,11 @@ export default function App() {
     };
   }, [deviceAccessState, syncWithCloud]);
 
-  // Keep L1 localStorage synced on any state update
+  // Keep L1 localStorage synced on any state update (using compact v2 serialization for products)
   useEffect(() => {
-    saveToStorage(STORAGE_KEYS.PRODUCTS, products);
+    if (lastSavedProductsRef.current === products) return;
+    lastSavedProductsRef.current = products;
+    saveProductsToStorage(products);
   }, [products]);
 
   useEffect(() => {
@@ -883,7 +1161,7 @@ export default function App() {
   };
 
   const handleManualCloudPull = async () => {
-    await syncWithCloud(false);
+    await syncWithCloud(false, true);
     showQuickNotice('Pulled latest records from Cloud Store!');
   };
 
@@ -897,10 +1175,13 @@ export default function App() {
     [customerSummaries]
   );
 
-  const lowStockCount = useMemo(
-    () => products.filter((p) => p.stock <= 5).length,
-    [products]
-  );
+  const lowStockCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < products.length; i++) {
+      if (products[i].stock <= 5) count++;
+    }
+    return count;
+  }, [products]);
 
   // Cart Handlers
   const handleAddProductToCart = (product: Product) => {
@@ -980,7 +1261,10 @@ export default function App() {
       customerName: customerLabel,
     };
     const nextParked = [...parkedCarts, newParked];
-    void saveAllToCloud({ parkedCarts: nextParked });
+    void saveDeltaToCloud(
+      { parkedCarts: nextParked },
+      { upsertParkedCarts: [newParked] }
+    );
     setCart([]);
     setDiscount(0);
     showQuickNotice(`Parked cart "${newParked.label}". Ready for next customer.`);
@@ -993,13 +1277,19 @@ export default function App() {
     setCart(target.items);
     setDiscount(target.discount);
     const nextParked = parkedCarts.filter((p) => p.id !== parkedId);
-    void saveAllToCloud({ parkedCarts: nextParked });
+    void saveDeltaToCloud(
+      { parkedCarts: nextParked },
+      { deleteParkedCartIds: [parkedId] }
+    );
     showQuickNotice(`Resumed parked cart "${target.label}".`);
   };
 
   const handleDeleteParkedCart = (parkedId: string) => {
     const nextParked = parkedCarts.filter((p) => p.id !== parkedId);
-    void saveAllToCloud({ parkedCarts: nextParked });
+    void saveDeltaToCloud(
+      { parkedCarts: nextParked },
+      { deleteParkedCartIds: [parkedId] }
+    );
   };
 
   // Complete Sale & Deduct Stock (Write-Through: 0ms L1 + Immediate L2 Push)
@@ -1062,21 +1352,32 @@ export default function App() {
       voided: false,
     };
 
+    const updatedProductsForCloud: Product[] = [];
+    const soldById = new Map(cart.map((c) => [c.productId, c.quantity]));
+    const nowIso = new Date().toISOString();
     const nextProducts = products.map((prod) => {
-      const soldItem = cart.find((c) => c.productId === prod.id);
-      if (!soldItem) return prod;
-      return {
+      const soldQty = soldById.get(prod.id);
+      if (!soldQty) return prod;
+      const updatedProd: Product = {
         ...prod,
-        stock: prod.stock - soldItem.quantity,
-        updatedAt: new Date().toISOString(),
+        stock: prod.stock - soldQty,
+        updatedAt: nowIso,
       };
+      updatedProductsForCloud.push(updatedProd);
+      return updatedProd;
     });
 
     const nextSales = [newSale, ...sales];
-    void saveAllToCloud({
-      products: nextProducts,
-      sales: nextSales,
-    });
+    void saveDeltaToCloud(
+      {
+        products: nextProducts,
+        sales: nextSales,
+      },
+      {
+        upsertProducts: updatedProductsForCloud,
+        upsertSales: [newSale],
+      }
+    );
 
     setCart([]);
     setDiscount(0);
@@ -1089,7 +1390,7 @@ export default function App() {
     }
   };
 
-  // Inventory Handlers (Write-Through: 0ms L1 + Immediate L2 Push)
+  // Inventory Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
   const handleSaveProduct = (savedProduct: Product) => {
     const exists = products.some((p) => p.id === savedProduct.id);
     const nextProducts = exists
@@ -1111,28 +1412,38 @@ export default function App() {
       )
     );
 
-    void saveAllToCloud({ products: nextProducts });
+    void saveDeltaToCloud(
+      { products: nextProducts },
+      { upsertProducts: [savedProduct] }
+    );
     showQuickNotice(`Auto-saved product "${savedProduct.name}" to Cloud.`);
   };
 
   const handleDeleteProduct = (productId: string) => {
     const nextProducts = products.filter((p) => p.id !== productId);
     setCart((prev) => prev.filter((i) => i.productId !== productId));
-    void saveAllToCloud({ products: nextProducts });
+    void saveDeltaToCloud(
+      { products: nextProducts },
+      { deleteProductIds: [productId] }
+    );
     showQuickNotice('Deleted product and updated Cloud Store.');
   };
 
   const handleRestockProduct = (productId: string, addQty: number) => {
-    const nextProducts = products.map((p) =>
-      p.id === productId
-        ? {
-            ...p,
-            stock: p.stock + addQty,
-            updatedAt: new Date().toISOString(),
-          }
-        : p
+    let updatedProduct: Product | null = null;
+    const nextProducts = products.map((p) => {
+      if (p.id !== productId) return p;
+      updatedProduct = {
+        ...p,
+        stock: p.stock + addQty,
+        updatedAt: new Date().toISOString(),
+      };
+      return updatedProduct;
+    });
+    void saveDeltaToCloud(
+      { products: nextProducts },
+      { upsertProducts: updatedProduct ? [updatedProduct] : [] }
     );
-    void saveAllToCloud({ products: nextProducts });
     showQuickNotice(`Added +${addQty} stock (auto-saved to Cloud).`);
   };
 
@@ -1176,7 +1487,10 @@ export default function App() {
     };
 
     const nextUtangPayments = [newPayment, ...utangPayments];
-    void saveAllToCloud({ utangPayments: nextUtangPayments });
+    void saveDeltaToCloud(
+      { utangPayments: nextUtangPayments },
+      { upsertUtangPayments: [newPayment] }
+    );
     setActiveReceipt({ kind: 'UTANG_PAYMENT', payment: newPayment });
 
     if (settings.autoPrint) {
@@ -1186,14 +1500,14 @@ export default function App() {
     }
   };
 
-  // Shift & Cash Drawer Adjustment Handlers (Write-Through: 0ms L1 + Immediate L2 Push)
+  // Shift & Cash Drawer Adjustment Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
   const handleUpdateShiftRecord = (record: DailyShiftRecord) => {
     const exists = shifts.some((s) => s.dateKey === record.dateKey);
     const nextShifts = exists
       ? shifts.map((s) => (s.dateKey === record.dateKey ? record : s))
       : [...shifts, record];
 
-    void saveAllToCloud({ shifts: nextShifts });
+    void saveDeltaToCloud({ shifts: nextShifts }, { upsertShifts: [record] });
     showQuickNotice(`Auto-saved shift cash drawer record for ${record.dateKey}.`);
   };
 
@@ -1203,13 +1517,19 @@ export default function App() {
       id: `adj-${Date.now()}`,
     };
     const nextAdjustments = [newAdj, ...adjustments];
-    void saveAllToCloud({ adjustments: nextAdjustments });
+    void saveDeltaToCloud(
+      { adjustments: nextAdjustments },
+      { upsertAdjustments: [newAdj] }
+    );
     showQuickNotice(`Auto-saved drawer entry: ${adj.reason}`);
   };
 
   const handleDeleteCashAdjustment = (adjId: string) => {
     const nextAdjustments = adjustments.filter((a) => a.id !== adjId);
-    void saveAllToCloud({ adjustments: nextAdjustments });
+    void saveDeltaToCloud(
+      { adjustments: nextAdjustments },
+      { deleteAdjustmentIds: [adjId] }
+    );
   };
 
   const handlePrintZReading = (zReport: ZReadingReportData) => {
@@ -1221,32 +1541,45 @@ export default function App() {
     }
   };
 
-  // Void Sale & Restore Stock Handler (Write-Through: 0ms L1 + Immediate L2 Push)
+  // Void Sale & Restore Stock Handler (Write-Through: 0ms L1 + Fast Targeted L2 Push)
   const handleVoidSale = (saleId: string) => {
     const targetSale = sales.find((s) => s.id === saleId);
     if (!targetSale || targetSale.voided) return;
 
+    const restoredProductsForCloud: Product[] = [];
+    const saleQtyById = new Map(
+      targetSale.items.map((i) => [i.productId, i.quantity])
+    );
+    const nowIso = new Date().toISOString();
     const nextProducts = products.map((prod) => {
-      const itemInSale = targetSale.items.find((i) => i.productId === prod.id);
-      if (!itemInSale) return prod;
-      return {
+      const restoreQty = saleQtyById.get(prod.id);
+      if (!restoreQty) return prod;
+      const updatedProd: Product = {
         ...prod,
-        stock: prod.stock + itemInSale.quantity,
-        updatedAt: new Date().toISOString(),
+        stock: prod.stock + restoreQty,
+        updatedAt: nowIso,
       };
+      restoredProductsForCloud.push(updatedProd);
+      return updatedProd;
     });
 
     const voidedSale: SaleTransaction = {
       ...targetSale,
       voided: true,
-      voidedAt: new Date().toISOString(),
+      voidedAt: nowIso,
     };
 
     const nextSales = sales.map((s) => (s.id === saleId ? voidedSale : s));
-    void saveAllToCloud({
-      products: nextProducts,
-      sales: nextSales,
-    });
+    void saveDeltaToCloud(
+      {
+        products: nextProducts,
+        sales: nextSales,
+      },
+      {
+        upsertProducts: restoredProductsForCloud,
+        upsertSales: [voidedSale],
+      }
+    );
 
     showQuickNotice(
       `Voided sale ${targetSale.receiptNo} and restored ${targetSale.totalItems} items back to inventory.`
@@ -1429,7 +1762,7 @@ export default function App() {
             autoPrint={settings.autoPrint}
             onToggleAutoPrint={(checked) => {
               const next = { ...settings, autoPrint: checked };
-              void saveAllToCloud({ settings: next });
+              void saveDeltaToCloud({ settings: next }, {});
             }}
             onAddProductToCart={handleAddProductToCart}
             onUpdateCartQuantity={handleUpdateCartQuantity}
@@ -1498,7 +1831,7 @@ export default function App() {
         }}
         onUpdatePaperSize={(paperSize: PaperSize) => {
           const next = { ...settings, paperSize };
-          void saveAllToCloud({ settings: next });
+          void saveDeltaToCloud({ settings: next }, {});
         }}
       />
 
@@ -1508,7 +1841,7 @@ export default function App() {
         onClose={() => setIsSettingsModalOpen(false)}
         settings={settings}
         onSaveSettings={(newSettings) => {
-          void saveAllToCloud({ settings: newSettings });
+          void saveDeltaToCloud({ settings: newSettings }, {});
         }}
         products={products}
         sales={sales}

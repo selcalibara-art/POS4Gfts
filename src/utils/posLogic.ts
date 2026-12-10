@@ -15,6 +15,23 @@ import {
   PAST_POS_INVENTORY_PRODUCTS,
 } from '../data/pastPosInventory';
 import { PAST_POS_PART1_PRODUCTS } from '../data/pastPosInventoryPart1';
+import { PAST_POS_PART2_PRODUCTS } from '../data/pastPosInventoryPart2';
+import { PAST_POS_PART3_PRODUCTS } from '../data/pastPosInventoryPart3';
+import { PAST_POS_PART4_PRODUCTS } from '../data/pastPosInventoryPart4';
+import { PAST_POS_PART5_PRODUCTS } from '../data/pastPosInventoryPart5';
+import { PAST_POS_PART6_PRODUCTS } from '../data/pastPosInventoryPart6';
+import { PAST_POS_PART7_PRODUCTS } from '../data/pastPosInventoryPart7';
+import { PAST_POS_PART8_PRODUCTS } from '../data/pastPosInventoryPart8';
+import { PAST_POS_PART9_PRODUCTS } from '../data/pastPosInventoryPart9';
+import { PAST_POS_PART10_PRODUCTS } from '../data/pastPosInventoryPart10';
+import { PAST_POS_PART11_PRODUCTS } from '../data/pastPosInventoryPart11';
+import { PAST_POS_PART12_PRODUCTS } from '../data/pastPosInventoryPart12';
+import { PAST_POS_PART13_PRODUCTS } from '../data/pastPosInventoryPart13';
+import { PAST_POS_PART14_PRODUCTS } from '../data/pastPosInventoryPart14';
+import { PAST_POS_PART15_PRODUCTS } from '../data/pastPosInventoryPart15';
+import { PAST_POS_PART16_PRODUCTS } from '../data/pastPosInventoryPart16';
+import { PAST_POS_PART17_PRODUCTS } from '../data/pastPosInventoryPart17';
+import { PAST_POS_PART18_PRODUCTS } from '../data/pastPosInventoryPart18';
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   storeName: 'FOUR GIFTS STORE',
@@ -26,11 +43,76 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   autoPrint: true,
 };
 
-export const INITIAL_PRODUCTS: Product[] = [
+/**
+ * Deduplicates a list of products in order, keeping the NEWEST (later) entry
+ * whenever a duplicate product ID or primary barcode appears.
+ */
+export function deduplicateCatalogKeepLatest(products: Product[]): Product[] {
+  const slots: Array<Product | null> = [];
+  const idToIndex = new Map<string, number>();
+  const barcodeToIndex = new Map<string, number>();
+
+  for (const prod of products) {
+    const idKey = (prod.id || '').trim().toLowerCase();
+    const barcodeKey = (prod.barcode || '').trim().toLowerCase();
+
+    if (idKey) {
+      const prevIdx = idToIndex.get(idKey);
+      if (prevIdx !== undefined && slots[prevIdx]) {
+        const prev = slots[prevIdx]!;
+        idToIndex.delete(prev.id.trim().toLowerCase());
+        const prevBc = (prev.barcode || '').trim().toLowerCase();
+        if (prevBc) barcodeToIndex.delete(prevBc);
+        slots[prevIdx] = null;
+      }
+    }
+
+    if (barcodeKey) {
+      const prevIdx = barcodeToIndex.get(barcodeKey);
+      if (prevIdx !== undefined && slots[prevIdx]) {
+        const prev = slots[prevIdx]!;
+        idToIndex.delete(prev.id.trim().toLowerCase());
+        const prevBc = (prev.barcode || '').trim().toLowerCase();
+        if (prevBc) barcodeToIndex.delete(prevBc);
+        slots[prevIdx] = null;
+      }
+    }
+
+    const nextIdx = slots.length;
+    slots.push(prod);
+    if (idKey) idToIndex.set(idKey, nextIdx);
+    if (barcodeKey) barcodeToIndex.set(barcodeKey, nextIdx);
+  }
+
+  return slots.filter((item): item is Product => item !== null);
+}
+
+export const PAST_POS_PART14_TO_18_PRODUCTS: Product[] = deduplicateCatalogKeepLatest([
+  ...PAST_POS_PART14_PRODUCTS,
+  ...PAST_POS_PART15_PRODUCTS,
+  ...PAST_POS_PART16_PRODUCTS,
+  ...PAST_POS_PART17_PRODUCTS,
+  ...PAST_POS_PART18_PRODUCTS,
+]);
+
+export const INITIAL_PRODUCTS: Product[] = deduplicateCatalogKeepLatest([
   ...CIGARETTE_CATALOG_PRODUCTS,
   ...PAST_POS_INVENTORY_PRODUCTS,
   ...PAST_POS_PART1_PRODUCTS,
-];
+  ...PAST_POS_PART2_PRODUCTS,
+  ...PAST_POS_PART3_PRODUCTS,
+  ...PAST_POS_PART4_PRODUCTS,
+  ...PAST_POS_PART5_PRODUCTS,
+  ...PAST_POS_PART6_PRODUCTS,
+  ...PAST_POS_PART7_PRODUCTS,
+  ...PAST_POS_PART8_PRODUCTS,
+  ...PAST_POS_PART9_PRODUCTS,
+  ...PAST_POS_PART10_PRODUCTS,
+  ...PAST_POS_PART11_PRODUCTS,
+  ...PAST_POS_PART12_PRODUCTS,
+  ...PAST_POS_PART13_PRODUCTS,
+  ...PAST_POS_PART14_TO_18_PRODUCTS,
+]);
 
 const LEGACY_PLACEHOLDER_IDS = new Set([
   'prod-1001',
@@ -55,10 +137,12 @@ export function isCigaretteProduct(
 /**
  * Merges existing store products (preserving store-edited prices/stocks like Camel Yellow, Wilkins, Sumo)
  * with imported Past POS Inventory + Cigarette Catalog while dropping untouched legacy dummy placeholders.
+ * Pass `{ replaceDuplicatesWithNew: true }` to keep newer imported items whenever a duplicate ID or barcode exists.
  */
 export function mergeStoreCatalogWithImports(
   existingProducts: Product[],
-  importedCatalog: Product[] = INITIAL_PRODUCTS
+  importedCatalog: Product[] = INITIAL_PRODUCTS,
+  options?: { replaceDuplicatesWithNew?: boolean }
 ): Product[] {
   const cleanedExisting = existingProducts.filter((p) => {
     const isUntouchedLegacyDummy =
@@ -68,11 +152,24 @@ export function mergeStoreCatalogWithImports(
     return !isUntouchedLegacyDummy;
   });
 
-  const merged: Product[] = cleanedExisting.map((p) => ({
+  const normalizedExisting: Product[] = cleanedExisting.map((p) => ({
     ...p,
     category: isCigaretteProduct(p) ? 'Cigarettes' : p.category,
   }));
 
+  if (options?.replaceDuplicatesWithNew) {
+    const normalizedImports: Product[] = importedCatalog.map((item) => ({
+      ...item,
+      category: isCigaretteProduct(item) ? 'Cigarettes' : item.category,
+      capitalPrice: 0,
+    }));
+    return deduplicateCatalogKeepLatest([
+      ...normalizedExisting,
+      ...normalizedImports,
+    ]);
+  }
+
+  const merged: Product[] = [...normalizedExisting];
   const seenIds = new Set(merged.map((p) => p.id.toLowerCase()));
   const seenBarcodes = new Set(
     merged
@@ -92,6 +189,25 @@ export function mergeStoreCatalogWithImports(
   }
 
   return merged;
+}
+
+/**
+ * Upgrades an existing live store catalog with the full baseline catalog (preserving unrelated custom items)
+ * AND applies a newer import batch where any duplicate ID or barcode keeps the new item.
+ */
+export function mergeCatalogKeepNewBatch(
+  existingProducts: Product[],
+  baselineCatalog: Product[] = INITIAL_PRODUCTS,
+  newOverrideBatch: Product[] = PAST_POS_PART14_TO_18_PRODUCTS
+): Product[] {
+  const withBaseline = mergeStoreCatalogWithImports(
+    existingProducts,
+    baselineCatalog,
+    { replaceDuplicatesWithNew: false }
+  );
+  return mergeStoreCatalogWithImports(withBaseline, newOverrideBatch, {
+    replaceDuplicatesWithNew: true,
+  });
 }
 
 export function formatPHP(amount: number): string {
@@ -1464,16 +1580,24 @@ export function parsePastPosCsv(
       : [];
 
     let primaryBarcode = (barcodeList[0] || stockNo || `SKU-${i}`).slice(0, 64);
+    const altBarcodes = barcodeList.slice(1);
     if (usedBarcodes.has(primaryBarcode.toLowerCase())) {
+      const collidingBc = primaryBarcode;
       if (stockNo && !usedBarcodes.has(stockNo.toLowerCase())) {
         primaryBarcode = stockNo.slice(0, 64);
+        if (
+          collidingBc &&
+          collidingBc !== primaryBarcode &&
+          !altBarcodes.includes(collidingBc)
+        ) {
+          altBarcodes.unshift(collidingBc);
+        }
       } else {
         continue; // Already exists in catalog
       }
     }
     usedBarcodes.add(primaryBarcode.toLowerCase());
 
-    const altBarcodes = barcodeList.slice(1);
     const tags = tagsIdx >= 0 ? (r[tagsIdx] || '').trim() : '';
     const desc = descIdx >= 0 ? (r[descIdx] || '').trim() : '';
     if (
@@ -1496,7 +1620,7 @@ export function parsePastPosCsv(
     if (altBarcodes.length > 0) {
       noteParts.push(`Alt: ${altBarcodes.join(', ')}`);
     }
-    if (/sc[\s/_-]*pwd/i.test(tags)) {
+    if (/sc[\s/_-]*pwd|seniorcitizen|@senior/i.test(tags)) {
       noteParts.push('SC/PWD eligible');
     }
 

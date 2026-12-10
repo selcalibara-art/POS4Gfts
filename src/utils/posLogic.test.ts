@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   INITIAL_PRODUCTS,
+  PAST_POS_PART14_TO_18_PRODUCTS,
   aggregateCustomerUtang,
   calculateCartTotals,
   calculateProductProfit,
@@ -9,6 +10,7 @@ import {
   computeDailyDrawerMetrics,
   computeDailySalesSeries,
   computeWeeklySalesSeries,
+  deduplicateCatalogKeepLatest,
   findDuplicateBarcode,
   formatLocalDateKey,
   formatPHP,
@@ -16,15 +18,16 @@ import {
   generateReceiptNumber,
   generateSevenDayStoreSimulation,
   isCigaretteProduct,
+  mergeCatalogKeepNewBatch,
   mergeStoreCatalogWithImports,
   parsePastPosCsv,
 } from './posLogic';
 import { CartItem, Product, SaleTransaction, UtangPaymentTransaction } from '../types/pos';
 
-test('INITIAL_PRODUCTS contains all 1,122 imported Past POS spreadsheet rows (122 + 1,000 Part 1) plus Cigarette catalog (25 items) with Firestore-safe fields', () => {
-  assert.equal(INITIAL_PRODUCTS.length, 1147);
+test('INITIAL_PRODUCTS contains all 17,016 deduplicated Past POS items (Parts 1–18 + Cigarettes, keeping newest on duplicate) with Firestore-safe fields', () => {
+  assert.equal(INITIAL_PRODUCTS.length, 17016);
   const cigs = INITIAL_PRODUCTS.filter((p) => isCigaretteProduct(p));
-  assert.equal(cigs.length, 28);
+  assert.equal(cigs.length, 101);
 
   // Every item must satisfy Firestore pos_products security rules and have unique ID & barcode
   const seenIds = new Set<string>();
@@ -85,6 +88,247 @@ test('INITIAL_PRODUCTS contains all 1,122 imported Past POS spreadsheet rows (12
 
   const multiBarcodeItem = INITIAL_PRODUCTS.find((p) => p.id === 'pos-10472');
   assert.ok(multiBarcodeItem?.note?.includes('Alt:'));
+
+  // Spot-check newly imported products_part2.csv items (including barcode collision fallback)
+  const ulalammm = INITIAL_PRODUCTS.find((p) => p.id === 'pos-12013');
+  assert.equal(ulalammm?.name, 'Ulalammm Puso Kong Dinuguan 85g');
+  assert.equal(ulalammm?.barcode, '4806521130044');
+  assert.equal(ulalammm?.sellingPrice, 16.9);
+
+  const carloRossi = INITIAL_PRODUCTS.find((p) => p.id === 'pos-12473');
+  assert.equal(carloRossi?.name, 'Carlo Rossi Red Moscato 750ml');
+  assert.equal(carloRossi?.barcode, '12473');
+  assert.ok(carloRossi?.note?.includes('Alt: 085000025123'));
+
+  const luckyMeBeef = INITIAL_PRODUCTS.find((p) => p.id === 'pos-14784');
+  assert.equal(luckyMeBeef?.name, 'Lucky Me Inst Ndl Beef 55g');
+  assert.equal(luckyMeBeef?.barcode, '4807770270017');
+  assert.equal(luckyMeBeef?.sellingPrice, 12);
+
+  const bearBrandStrawberry = INITIAL_PRODUCTS.find((p) => p.id === 'pos-15078');
+  assert.equal(bearBrandStrawberry?.name, 'BEAR BRAND MILK STRAWBERRY 300G');
+  assert.equal(bearBrandStrawberry?.sellingPrice, 100.65);
+
+  // Spot-check newly imported products_part3.csv items
+  const bearBrandYogu = INITIAL_PRODUCTS.find((p) => p.id === 'pos-15079');
+  assert.equal(bearBrandYogu?.name, 'Bear Brand Yogu Green Apple 110ml');
+  assert.equal(bearBrandYogu?.barcode, '4800361398404');
+  assert.equal(bearBrandYogu?.sellingPrice, 14.3);
+
+  const coke15 = INITIAL_PRODUCTS.find((p) => p.id === 'pos-15448');
+  assert.equal(coke15?.name, 'Coke Reg Pet Bot 1.5lit');
+  assert.equal(coke15?.barcode, '4801981116072');
+  assert.equal(coke15?.sellingPrice, 75);
+
+  const caressMulti = INITIAL_PRODUCTS.find((p) => p.id === 'pos-15260');
+  assert.ok(caressMulti?.note?.includes('Alt: 0800488958888'));
+
+  // Spot-check newly imported products_part4.csv items
+  const harmonyNapkin = INITIAL_PRODUCTS.find((p) => p.id === 'pos-16096');
+  assert.equal(harmonyNapkin?.name, "Harmony T.Napkin Pre-Cut 2000'S");
+  assert.equal(harmonyNapkin?.barcode, '4906516212915');
+  assert.equal(harmonyNapkin?.sellingPrice, 86.4);
+
+  const colgateEmptyBc = INITIAL_PRODUCTS.find((p) => p.id === 'pos-16920354812498');
+  assert.equal(colgateEmptyBc?.name, 'Colgate Tpaste F-Conf Mouthwash 145ml');
+  assert.equal(colgateEmptyBc?.barcode, '16920354812498');
+  assert.equal(colgateEmptyBc?.sellingPrice, 93.95);
+
+  const oishiBreadpan = INITIAL_PRODUCTS.find((p) => p.id === 'pos-17107');
+  assert.equal(oishiBreadpan?.name, 'Oishi Breadpan Chz&Onion (G) 42g');
+  assert.equal(oishiBreadpan?.barcode, '4800194173223');
+  assert.equal(oishiBreadpan?.sellingPrice, 15);
+
+  // Spot-check newly imported products_part5.csv items
+  const oishiGarlic = INITIAL_PRODUCTS.find((p) => p.id === 'pos-17108');
+  assert.equal(oishiGarlic?.name, 'Oishi Breadpan Garlic (R) 42g');
+  assert.equal(oishiGarlic?.barcode, '4800194173230');
+  assert.equal(oishiGarlic?.sellingPrice, 15);
+
+  const ufcFallback = INITIAL_PRODUCTS.find((p) => p.id === 'pos-18049');
+  assert.equal(ufcFallback?.name, 'Ufc Tomato Sauce 1000g');
+  assert.equal(ufcFallback?.barcode, '18049');
+  assert.ok(ufcFallback?.note?.includes('Alt: 014285002383'));
+
+  const wkChamporado = INITIAL_PRODUCTS.find((p) => p.id === 'pos-18109');
+  assert.equal(wkChamporado?.name, 'WHITE KING CHAMPORADO 2/227G-P');
+  assert.equal(wkChamporado?.sellingPrice, 109.65);
+
+  // Spot-check newly imported products_part6.csv items
+  const whisperLong = INITIAL_PRODUCTS.find((p) => p.id === 'pos-18110');
+  assert.equal(whisperLong?.name, 'Whisper Spr Cln&Dry Long W 2/8s-P');
+  assert.equal(whisperLong?.barcode, '4902430730273');
+  assert.equal(whisperLong?.sellingPrice, 117);
+
+  const silverSwanFallback = INITIAL_PRODUCTS.find((p) => p.id === 'pos-19733');
+  assert.equal(silverSwanFallback?.name, 'Silver Swan Uno Soysauce Bib 19l');
+  assert.equal(silverSwanFallback?.barcode, '19733');
+  assert.ok(silverSwanFallback?.note?.includes('Alt: 14800344005012'));
+
+  const colgateLast = INITIAL_PRODUCTS.find((p) => p.id === 'pos-19905');
+  assert.equal(colgateLast?.name, 'Colgate Tpste Cc Cment 20g');
+  assert.equal(colgateLast?.barcode, '19905');
+  assert.equal(colgateLast?.sellingPrice, 10);
+
+  // Spot-check newly imported products_part7.csv items
+  const palShmp = INITIAL_PRODUCTS.find((p) => p.id === 'pos-19907');
+  assert.equal(palShmp?.name, 'Pal Shmp Bril Shine W 13ml');
+  assert.equal(palShmp?.barcode, '8850006491133');
+  assert.equal(palShmp?.sellingPrice, 4.5);
+
+  const emperadorLast = INITIAL_PRODUCTS.find((p) => p.id === 'pos-22087');
+  assert.equal(emperadorLast?.name, 'Emperador Brndy Double Light 1l');
+  assert.equal(emperadorLast?.barcode, '4800142118290');
+  assert.equal(emperadorLast?.sellingPrice, 185);
+
+  // Spot-check newly imported products_part8.csv items (including barcode collision fallback)
+  const jbCologne = INITIAL_PRODUCTS.find((p) => p.id === 'pos-22089');
+  assert.equal(jbCologne?.name, 'Jb Cologne Bounce 125ml');
+  assert.equal(jbCologne?.barcode, '4801010121244');
+  assert.equal(jbCologne?.sellingPrice, 71.65);
+
+  const silverSwan5Gal = INITIAL_PRODUCTS.find((p) => p.id === 'pos-23947');
+  assert.equal(silverSwan5Gal?.name, 'Silver Swan Soysauce Bib 5gal 19l');
+  assert.equal(silverSwan5Gal?.barcode, '23947');
+  assert.ok(silverSwan5Gal?.note?.includes('Alt: 14800344001007'));
+
+  const barrioFiestaLast = INITIAL_PRODUCTS.find((p) => p.id === 'pos-24111');
+  assert.equal(barrioFiestaLast?.name, 'Barrio Fsta Bagoong Swt Chili 250g');
+  assert.equal(barrioFiestaLast?.barcode, '4800119234466');
+  assert.equal(barrioFiestaLast?.sellingPrice, 135.8);
+
+  // Spot-check newly imported products_part9.csv items (including multi-barcode preservation)
+  const barrioPb = INITIAL_PRODUCTS.find((p) => p.id === 'pos-24113');
+  assert.equal(barrioPb?.name, 'Barrio Fsta Pb Creamy&Sweet 227g');
+  assert.equal(barrioPb?.barcode, '4800119237603');
+  assert.equal(barrioPb?.sellingPrice, 98.25);
+
+  const royalElephant = INITIAL_PRODUCTS.find((p) => p.id === 'pos-24593');
+  assert.equal(royalElephant?.name, 'Royal Elephant Sinandomeng 2kg');
+  assert.equal(royalElephant?.barcode, '0745114288042');
+  assert.ok(royalElephant?.note?.includes('Alt: 745114288042'));
+
+  const masterLast = INITIAL_PRODUCTS.find((p) => p.id === 'pos-26164');
+  assert.equal(masterLast?.name, 'Master F.Wash Oil Cntrl Max 12g');
+  assert.equal(masterLast?.barcode, '4800888183286');
+  assert.equal(masterLast?.sellingPrice, 17.9);
+
+  // Spot-check newly imported products_part10.csv items (including empty-barcode SKU fallback)
+  const skinwhiteLtn = INITIAL_PRODUCTS.find((p) => p.id === 'pos-26167');
+  assert.equal(skinwhiteLtn?.name, 'Skinwhite Ltn Powervitamin 200ml');
+  assert.equal(skinwhiteLtn?.barcode, '4800119240047');
+  assert.equal(skinwhiteLtn?.sellingPrice, 177.25);
+
+  const symbolScanner = INITIAL_PRODUCTS.find((p) => p.id === 'pos-26273');
+  assert.equal(symbolScanner?.name, "Symbol Barcode Scanner Ds9308 1'S");
+  assert.equal(symbolScanner?.barcode, '26273');
+  assert.equal(symbolScanner?.sellingPrice, 10732.8);
+
+  const cskCondLast = INITIAL_PRODUCTS.find((p) => p.id === 'pos-28093');
+  assert.equal(cskCondLast?.name, 'Csk Cond 3kertn Ult Rpr&Shn G 340ml');
+  assert.equal(cskCondLast?.barcode, '4800888206107');
+  assert.equal(cskCondLast?.sellingPrice, 342.7);
+
+  // Spot-check newly imported products_part11.csv items (including barcode collision fallback)
+  const cskPart11First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-28095');
+  assert.equal(cskPart11First?.name, 'Csk Cond 3krtn Ult H.Def Grn 340ml');
+  assert.equal(cskPart11First?.barcode, '4800888220943');
+  assert.equal(cskPart11First?.sellingPrice, 342.7);
+
+  const camelBoxFallback = INITIAL_PRODUCTS.find((p) => p.id === 'pos-29811');
+  assert.equal(camelBoxFallback?.name, 'Camel Yellow Box 20s');
+  assert.equal(camelBoxFallback?.barcode, '29811');
+  assert.ok(camelBoxFallback?.note?.includes('Alt: 40329055'));
+
+  const novaPart11Last = INITIAL_PRODUCTS.find((p) => p.id === 'pos-30096');
+  assert.equal(novaPart11Last?.name, '67730 Nova Greens Swt Corn(Y)40g');
+  assert.equal(novaPart11Last?.barcode, '4800016677304');
+  assert.equal(novaPart11Last?.sellingPrice, 17.75);
+
+  // Spot-check newly imported products_part12.csv items (including SC/PWD tag & collision fallback)
+  const novaPart12First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-30098');
+  assert.equal(novaPart12First?.name, '67727 Nova Greens Swt Corn(Y)78g');
+  assert.equal(novaPart12First?.barcode, '4800016677274');
+  assert.equal(novaPart12First?.sellingPrice, 37.6);
+
+  const bearBrand840Fallback = INITIAL_PRODUCTS.find((p) => p.id === 'pos-31910');
+  assert.equal(bearBrand840Fallback?.name, 'Bear Brand Milk W/Iron 840g-P');
+  assert.equal(bearBrand840Fallback?.barcode, '31910');
+  assert.ok(bearBrand840Fallback?.note?.includes('Alt: 4800361426428'));
+  assert.ok(bearBrand840Fallback?.note?.includes('SC/PWD eligible'));
+
+  const knickPart12Last = INITIAL_PRODUCTS.find((p) => p.id === 'pos-32140');
+  assert.equal(knickPart12Last?.name, 'Knick Knacks Milk 10/21g-P');
+  assert.equal(knickPart12Last?.barcode, '4806533320181');
+  assert.equal(knickPart12Last?.sellingPrice, 85);
+
+  // Spot-check newly imported products_part13.csv items (including SKU-prefix collision fallback & control-char sanitization)
+  const knickPart13First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-32142');
+  assert.equal(knickPart13First?.name, 'Knick Knacks Milk 10/21g-P');
+  assert.equal(knickPart13First?.barcode, '4806533320204');
+  assert.equal(knickPart13First?.sellingPrice, 84.55);
+
+  const mightyBlueSkuFallback = INITIAL_PRODUCTS.find((p) => p.id === 'pos-4032900145211');
+  assert.equal(mightyBlueSkuFallback?.name, 'mighty blue');
+  assert.equal(mightyBlueSkuFallback?.barcode, 'SKU-4032900145211');
+  assert.ok(mightyBlueSkuFallback?.note?.includes('Alt: 4032900145211'));
+
+  const empressClean = INITIAL_PRODUCTS.find((p) => p.id === 'pos-33316');
+  assert.equal(empressClean?.name, 'Empress Shmp Lng&Hlthy G 11+1/21ml');
+
+  const dmPart13Last = INITIAL_PRODUCTS.find((p) => p.id === 'pos-4800024575210');
+  assert.equal(dmPart13Last?.name, 'Dm Fruitastic Jce 4 Seasons 240ml');
+  assert.equal(dmPart13Last?.barcode, '4800024575210');
+  assert.equal(dmPart13Last?.sellingPrice, 9.5);
+
+  // Spot-check newly imported Parts 14–18 items & verify duplicates kept the NEW entry
+  const part14First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-4800024575586');
+  assert.equal(part14First?.name, 'Dm Ketchup Tomato 320g-P');
+  assert.equal(part14First?.barcode, '4800024575586');
+  assert.equal(part14First?.sellingPrice, 30.65);
+
+  const part15First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-4806507669117');
+  assert.equal(part15First?.name, 'calypso pack  mic 500ml');
+  assert.equal(part15First?.sellingPrice, 10);
+
+  const part16First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-7493');
+  assert.equal(part16First?.name, 'Baygon M.Insect Spray Kb Ref100ml');
+  assert.equal(part16First?.barcode, '4801234111069');
+  assert.equal(part16First?.sellingPrice, 78.2);
+
+  const part17First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-8666');
+  assert.equal(part17First?.name, 'Nestogen Two Fonmlk 6-12mos 135g');
+  assert.equal(part17First?.barcode, '4800361378390');
+  assert.equal(part17First?.sellingPrice, 87);
+
+  const part18First = INITIAL_PRODUCTS.find((p) => p.id === 'pos-9760');
+  assert.equal(part18First?.name, 'Modess C.Soft Reg Maxi W 32/1s');
+  assert.equal(part18First?.barcode, '4801010340737');
+  assert.equal(part18First?.sellingPrice, 149);
+
+  const part18Last = INITIAL_PRODUCTS.find((p) => p.id === 'pos-X');
+  assert.equal(part18Last?.name, 'nissin stick wafer chocolate');
+  assert.equal(part18Last?.sellingPrice, 9);
+
+  // Duplicate replacement verification ("if there are any duplicate keep the new one"):
+  // 1) Part 14 replaced older Part 11 item pos-28631 for barcode 4800030270208
+  const oatsNew = INITIAL_PRODUCTS.find((p) => p.barcode === '4800030270208');
+  assert.equal(oatsNew?.id, 'pos-4800030270208');
+  assert.equal(oatsNew?.name, 'Aust Hrvst Oat Quick Cook 3/500+50g-P');
+  assert.equal(oatsNew?.sellingPrice, 70);
+  assert.equal(INITIAL_PRODUCTS.some((p) => p.id === 'pos-28631'), false);
+
+  // 2) Part 17 replaced earlier Part 14 item pos-4800361393669 for barcode 4800361393669
+  const nescafeNew = INITIAL_PRODUCTS.find((p) => p.barcode === '4800361393669');
+  assert.equal(nescafeNew?.id, 'pos-9588');
+  assert.equal(nescafeNew?.name, 'Nescafe Cof Classic 185g(170g)');
+  assert.equal(INITIAL_PRODUCTS.some((p) => p.id === 'pos-4800361393669'), false);
+
+  // 3) Part 16 replaced earlier Part 14 item pos-4800361348607 for barcode 4800361348607
+  const nestogenNew = INITIAL_PRODUCTS.find((p) => p.barcode === '4800361348607');
+  assert.equal(nestogenNew?.id, 'pos-8665');
+  assert.equal(nestogenNew?.name, 'Nestogen One Infmlk 0-6mos 340g');
+  assert.equal(INITIAL_PRODUCTS.some((p) => p.id === 'pos-4800361348607'), false);
 });
 
 test('mergeStoreCatalogWithImports preserves custom existing items while removing untouched placeholders', () => {
@@ -125,27 +369,125 @@ test('mergeStoreCatalogWithImports preserves custom existing items while removin
   ];
 
   const merged = mergeStoreCatalogWithImports(existingStoreProducts, INITIAL_PRODUCTS);
-  // Legacy prod-1001 dropped, custom Camel & Wilkins kept, plus remaining 1,146 imported items
+  // Legacy prod-1001 dropped, custom Camel & Wilkins kept (matching 40329055 and 4801981126866), plus remaining imported items
   assert.equal(merged.some((p) => p.id === 'prod-1001'), false);
   const keptCamel = merged.find((p) => p.barcode === '40329055');
   assert.equal(keptCamel?.id, 'custom-camel');
   assert.equal(keptCamel?.sellingPrice, 9);
   assert.equal(keptCamel?.category, 'Cigarettes');
-  assert.equal(merged.some((p) => p.barcode === '4801981126866'), true);
-  assert.equal(merged.length, 1148);
+  const keptWilkins = merged.find((p) => p.barcode === '4801981126866');
+  assert.equal(keptWilkins?.id, 'custom-wilkins');
+  assert.equal(merged.length, 17016);
+});
+
+test('deduplicateCatalogKeepLatest and mergeCatalogKeepNewBatch keep newer duplicates while preserving unrelated custom items', () => {
+  const deduped = deduplicateCatalogKeepLatest([
+    {
+      id: 'pos-old-id',
+      barcode: '4800030270208',
+      name: 'Old Oats',
+      category: 'General Merchandise',
+      capitalPrice: 0,
+      sellingPrice: 75.1,
+      stock: 5,
+      note: '',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    },
+    {
+      id: 'pos-same-id',
+      barcode: '111111',
+      name: 'Old Same ID',
+      category: 'General Merchandise',
+      capitalPrice: 0,
+      sellingPrice: 10,
+      stock: 1,
+      note: '',
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    },
+    {
+      id: 'pos-new-id',
+      barcode: '4800030270208',
+      name: 'New Oats',
+      category: 'General Merchandise',
+      capitalPrice: 0,
+      sellingPrice: 70,
+      stock: 0,
+      note: '',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    },
+    {
+      id: 'pos-same-id',
+      barcode: '222222',
+      name: 'New Same ID',
+      category: 'General Merchandise',
+      capitalPrice: 0,
+      sellingPrice: 20,
+      stock: 3,
+      note: '',
+      updatedAt: '2026-12-09T00:00:00.000Z',
+    },
+  ]);
+
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].id, 'pos-new-id');
+  assert.equal(deduped[0].name, 'New Oats');
+  assert.equal(deduped[0].sellingPrice, 70);
+  assert.equal(deduped[1].id, 'pos-same-id');
+  assert.equal(deduped[1].name, 'New Same ID');
+  assert.equal(deduped[1].barcode, '222222');
+
+  // Simulate upgrading a live cloud store that still has old pos-28631 + custom Camel Yellow
+  const liveStore: Product[] = [
+    {
+      id: 'custom-camel',
+      barcode: '40329055',
+      name: 'Camel Yellow',
+      category: 'Cigarettes',
+      capitalPrice: 0,
+      sellingPrice: 9,
+      stock: 40,
+      note: '',
+      updatedAt: '2026-11-10T08:00:00.000Z',
+    },
+    {
+      id: 'pos-28631',
+      barcode: '4800030270208',
+      name: 'Aust Harvest Oats Q.Cook 500g',
+      category: 'General Merchandise',
+      capitalPrice: 0,
+      sellingPrice: 75.1,
+      stock: 1,
+      note: 'Stock No: 28631',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    },
+  ];
+  const upgraded = mergeCatalogKeepNewBatch(
+    liveStore,
+    INITIAL_PRODUCTS,
+    PAST_POS_PART14_TO_18_PRODUCTS
+  );
+  assert.equal(upgraded.length, 17016);
+  // Custom Camel Yellow is untouched
+  assert.equal(upgraded.find((p) => p.barcode === '40329055')?.id, 'custom-camel');
+  assert.equal(upgraded.find((p) => p.barcode === '40329055')?.sellingPrice, 9);
+  // Old pos-28631 was replaced by new Part 14 item pos-4800030270208
+  assert.equal(upgraded.some((p) => p.id === 'pos-28631'), false);
+  const upgradedOats = upgraded.find((p) => p.barcode === '4800030270208');
+  assert.equal(upgradedOats?.id, 'pos-4800030270208');
+  assert.equal(upgradedOats?.sellingPrice, 70);
 });
 
 test('parsePastPosCsv parses standard Past POS CSV rows, preserves alternate barcodes, and avoids collisions', () => {
   const sampleCsv = [
     'Stock_No,Name,Cost,Retail_Price,Quantity,Barcodes,Tags,Taxes,Tax_Exempt,Description,Enable_Decimal,Enable_Open_Price,Disable_Discount,Disable_Inventory,Supplier_Name,Supplier_List,Category_Name,Subcategory_Name,Status',
-    '"5001","Lucky Me Pancit Canton Calamansi","12.00","16.50","25","4807770270017,4807770279999","sc/pwd","","","","","","","","","","","","Active"',
+    '"5001","Lucky Me Pancit Canton Calamansi","12.00","16.50","25","4807770279901,4807770279999","sc/pwd","","","","","","","","","","","","Active"',
     '"5001.","Special Dot Item","0","10.00","5","","","","","","No","No","No","No","","","","","Active"',
   ].join('\n');
 
   const parsed = parsePastPosCsv(sampleCsv, INITIAL_PRODUCTS);
   assert.equal(parsed.length, 2);
   assert.equal(parsed[0].id, 'pos-5001');
-  assert.equal(parsed[0].barcode, '4807770270017');
+  assert.equal(parsed[0].barcode, '4807770279901');
   assert.equal(parsed[0].sellingPrice, 16.5);
   assert.equal(parsed[0].capitalPrice, 0);
   assert.equal(parsed[0].category, 'Groceries & Canned');
@@ -262,7 +604,7 @@ test('calculateProductProfit and findDuplicateBarcode work properly', () => {
   assert.equal(dup?.id, 'cig-camel-yellow-stk');
 
   const nextSku = generateNextSku(INITIAL_PRODUCTS);
-  assert.equal(nextSku, '48001');
+  assert.equal(nextSku, '787655');
 });
 
 test('aggregateCustomerUtang and computeDailyDrawerMetrics reconcile sales, opening float, expenses, and payments', () => {
