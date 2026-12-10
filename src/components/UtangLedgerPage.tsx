@@ -20,7 +20,6 @@ import {
 } from '../types/pos';
 import {
   formatPHP,
-  isValidDeviceAccessPassword,
   isValidOwnerPassword,
   roundCurrency,
   type UtangVoidOrRemoveRequest,
@@ -132,12 +131,9 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
     e.preventDefault();
     if (!removalTarget) return;
 
-    if (
-      !isValidDeviceAccessPassword(voidPassword) &&
-      !isValidOwnerPassword(voidPassword)
-    ) {
+    if (!isValidOwnerPassword(voidPassword)) {
       setVoidPasswordError(
-        'Incorrect password. Please enter your store login or owner password.'
+        'Incorrect owner password. Only the store owner password can void or remove Utang records.'
       );
       return;
     }
@@ -893,13 +889,13 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                 </div>
               )}
 
-              {/* Login Password Confirmation */}
+              {/* Owner Password Confirmation */}
               <div>
                 <label
                   htmlFor="utang-void-password"
                   className="block text-sm leading-5 font-semibold text-neutral-800 mb-1.5"
                 >
-                  Store Login Password *
+                  Owner Password *
                 </label>
                 <div className="relative">
                   <input
@@ -910,7 +906,7 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                       setVoidPassword(e.target.value);
                       if (voidPasswordError) setVoidPasswordError(null);
                     }}
-                    placeholder="Enter store login password..."
+                    placeholder="Enter owner password..."
                     autoComplete="current-password"
                     autoFocus
                     required
@@ -946,8 +942,8 @@ export const UtangLedgerPage: React.FC<UtangLedgerPageProps> = React.memo(({
                   </p>
                 ) : (
                   <p className="mt-1.5 text-xs leading-4 text-neutral-500">
-                    Password authorization (same as POS login) is required to
-                    void or remove Utang records.
+                    Owner password authorization is required to void or remove
+                    Utang records.
                   </p>
                 )}
               </div>

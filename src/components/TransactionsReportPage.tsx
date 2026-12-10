@@ -13,6 +13,10 @@ import {
   FileText,
   X,
   Trash2,
+  Lock,
+  Eye,
+  EyeOff,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   CashDrawerAdjustment,
@@ -27,6 +31,7 @@ import {
   formatPHP,
   getTodayLocalDateString,
   isSameLocalDay,
+  isValidOwnerPassword,
 } from '../utils/posLogic';
 import { SalesAnalyticsChart } from './SalesAnalyticsChart';
 
@@ -58,7 +63,37 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
   const todayStr = getTodayLocalDateString();
   const [selectedDateKey, setSelectedDateKey] = useState<string>(todayStr);
   const [searchQuery, setSearchQuery] = useState('');
-  const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
+  const [voidTargetSale, setVoidTargetSale] = useState<SaleTransaction | null>(null);
+  const [voidPassword, setVoidPassword] = useState('');
+  const [showVoidPassword, setShowVoidPassword] = useState(false);
+  const [voidPasswordError, setVoidPasswordError] = useState<string | null>(null);
+
+  const openVoidSaleModal = (sale: SaleTransaction) => {
+    setVoidTargetSale(sale);
+    setVoidPassword('');
+    setShowVoidPassword(false);
+    setVoidPasswordError(null);
+  };
+
+  const closeVoidSaleModal = () => {
+    setVoidTargetSale(null);
+    setVoidPassword('');
+    setShowVoidPassword(false);
+    setVoidPasswordError(null);
+  };
+
+  const handleConfirmVoidSaleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidTargetSale) return;
+    if (!isValidOwnerPassword(voidPassword)) {
+      setVoidPasswordError(
+        'Incorrect owner password. Only the store owner password can void a transaction.'
+      );
+      return;
+    }
+    onVoidSale(voidTargetSale.id);
+    closeVoidSaleModal();
+  };
 
   // Modals for Opening Float, Petty Cash Expense, and Closing Cash Count
   const [isFloatModalOpen, setIsFloatModalOpen] = useState(false);
@@ -650,38 +685,14 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
                           </button>
 
                           {!sale.voided && (
-                            <>
-                              {confirmVoidId !== sale.id ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmVoidId(sale.id)}
-                                  className="inline-flex items-center gap-1 px-3 py-2 text-xs leading-4 font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-lg"
-                                >
-                                  <RotateCcw className="w-4 h-4" />
-                                  <span>Void / Return Sale</span>
-                                </button>
-                              ) : (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      onVoidSale(sale.id);
-                                      setConfirmVoidId(null);
-                                    }}
-                                    className="px-3 py-2 text-xs leading-4 font-semibold bg-red-600 hover:bg-red-700 text-white rounded-lg"
-                                  >
-                                    Confirm Void
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmVoidId(null)}
-                                    className="px-2 py-2 text-xs leading-4 font-medium text-neutral-600 hover:text-[#181818]"
-                                  >
-                                    Cancel
-                                  </button>
-                                </div>
-                              )}
-                            </>
+                            <button
+                              type="button"
+                              onClick={() => openVoidSaleModal(sale)}
+                              className="inline-flex items-center gap-1 px-3 py-2 text-xs leading-4 font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-200 rounded-lg"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                              <span>Void / Return Sale</span>
+                            </button>
                           )}
                         </div>
                       </td>
@@ -964,6 +975,137 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
                 >
                   <Printer className="w-4 h-4" />
                   <span>Close Shift &amp; Print Z-Reading</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 4: Owner-Password Protected Void / Return Transaction Modal */}
+      {voidTargetSale && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#181818]/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="void-sale-modal-title"
+        >
+          <div className="bg-white border border-neutral-200 rounded-2xl max-w-md w-full overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200 bg-rose-50/70">
+              <div className="flex items-center gap-2">
+                <Lock className="w-5 h-5 text-rose-700 shrink-0" />
+                <h3
+                  id="void-sale-modal-title"
+                  className="text-lg leading-6 font-semibold text-[#181818]"
+                >
+                  Void / Return Sale Transaction
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={closeVoidSaleModal}
+                aria-label="Close Void Transaction Modal"
+                className="p-2 text-neutral-500 hover:text-[#181818] rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmVoidSaleSubmit} className="p-6 space-y-4">
+              <div className="p-4 bg-[#F6F6F4] border border-neutral-200 rounded-xl space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs leading-4 font-semibold text-neutral-600">
+                    {voidTargetSale.receiptNo}
+                  </span>
+                  <span className="font-mono text-base leading-6 font-semibold tabular-nums text-[#181818]">
+                    {formatPHP(voidTargetSale.grandTotal)}
+                  </span>
+                </div>
+                <div className="text-sm leading-5 font-semibold text-[#181818]">
+                  {voidTargetSale.paymentType}
+                  {voidTargetSale.customerName
+                    ? ` · ${voidTargetSale.customerName}`
+                    : ''}
+                </div>
+                <div className="text-xs leading-4 text-neutral-600">
+                  Voiding this sale restores {voidTargetSale.totalItems} item
+                  {voidTargetSale.totalItems === 1 ? '' : 's'} back to inventory
+                  stock and marks the receipt as VOIDED.
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="txn-void-owner-password"
+                  className="block text-sm leading-5 font-semibold text-neutral-800 mb-1.5"
+                >
+                  Owner Password *
+                </label>
+                <div className="relative">
+                  <input
+                    id="txn-void-owner-password"
+                    type={showVoidPassword ? 'text' : 'password'}
+                    value={voidPassword}
+                    onChange={(e) => {
+                      setVoidPassword(e.target.value);
+                      if (voidPasswordError) setVoidPasswordError(null);
+                    }}
+                    placeholder="Enter owner password..."
+                    autoComplete="current-password"
+                    autoFocus
+                    required
+                    className={`w-full pl-3.5 pr-10 py-2.5 text-sm leading-5 font-medium border rounded-xl focus:outline-none focus:ring-2 ${
+                      voidPasswordError
+                        ? 'border-rose-400 bg-rose-50/40 focus:ring-rose-500'
+                        : 'border-neutral-300 bg-white focus:ring-[#181818]'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowVoidPassword((v) => !v)}
+                    aria-label={
+                      showVoidPassword ? 'Hide password' : 'Show password'
+                    }
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-neutral-500 hover:text-[#181818]"
+                  >
+                    {showVoidPassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+
+                {voidPasswordError ? (
+                  <p
+                    role="alert"
+                    className="mt-2 flex items-center gap-1.5 text-xs leading-4 font-semibold text-rose-700"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{voidPasswordError}</span>
+                  </p>
+                ) : (
+                  <p className="mt-1.5 text-xs leading-4 text-neutral-500">
+                    Owner password authorization is required to void a sale
+                    transaction.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-neutral-200">
+                <button
+                  type="button"
+                  onClick={closeVoidSaleModal}
+                  className="px-3 py-2 text-sm leading-5 font-semibold text-neutral-600 hover:text-[#181818]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white text-sm leading-5 font-semibold rounded-xl"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Confirm Void Sale</span>
                 </button>
               </div>
             </form>
