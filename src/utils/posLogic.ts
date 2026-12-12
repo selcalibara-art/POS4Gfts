@@ -1979,3 +1979,567 @@ export function applyCatalogDelta(
   return customAdded.length > 0 ? [...customAdded, ...mergedBaseline] : mergedBaseline;
 }
 
+export interface RecordedDaySummary {
+  dateKey: string; // YYYY-MM-DD
+  label: string;
+  shortLabel: string;
+  isToday: boolean;
+  salesCount: number;
+  voidedCount: number;
+  grossSales: number;
+  cashCollected: number;
+  gcashCollected: number;
+  expectedCashInDrawer: number;
+  hourlyChecksCount: number;
+  manualChecksCount: number;
+  isClosed: boolean;
+}
+
+export function formatDateKeyLabel(
+  dateKey: string,
+  todayKey: string
+): { label: string; shortLabel: string; isToday: boolean } {
+  const parts = dateKey.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
+    return { label: dateKey, shortLabel: dateKey, isToday: dateKey === todayKey };
+  }
+  const d = new Date(parts[0], parts[1] - 1, parts[2]);
+  const fmt = d.toLocaleDateString('en-PH', {
+    weekday: 'short',
+    month: 'short',
+    day: '2-digit',
+    year: 'numeric',
+  });
+  const shortFmt = d.toLocaleDateString('en-PH', {
+    month: 'short',
+    day: '2-digit',
+    year: 'numeric',
+  });
+  const isToday = dateKey === todayKey;
+  return {
+    label: isToday ? `Today (${fmt})` : fmt,
+    shortLabel: isToday ? `Today · ${shortFmt}` : shortFmt,
+    isToday,
+  };
+}
+
+/**
+ * Discovers EVERY recorded calendar day across all sales, Utang payments, shifts, and adjustments
+ * (never truncated to 7 days), plus Today, sorted newest-first for permanent historical lookup.
+ */
+export function getAllRecordedDaysSummary(
+  sales: SaleTransaction[],
+  utangPayments: UtangPaymentTransaction[],
+  shifts: DailyShiftRecord[],
+  adjustments: CashDrawerAdjustment[],
+  referenceDate = new Date()
+): RecordedDaySummary[] {
+  const todayKey = formatLocalDateKey(referenceDate);
+  const dateKeySet = new Set<string>([todayKey]);
+
+  for (const s of sales) {
+    const dt = new Date(s.createdAt);
+    if (!Number.isNaN(dt.getTime())) dateKeySet.add(formatLocalDateKey(dt));
+  }
+  for (const u of utangPayments) {
+    const dt = new Date(u.createdAt);
+    if (!Number.isNaN(dt.getTime())) dateKeySet.add(formatLocalDateKey(dt));
+  }
+  for (const sh of shifts) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(sh.dateKey)) {
+      dateKeySet.add(sh.dateKey);
+    }
+  }
+  for (const adj of adjustments) {
+    const dt = new Date(adj.createdAt);
+    if (!Number.isNaN(dt.getTime())) dateKeySet.add(formatLocalDateKey(dt));
+  }
+
+  const sortedKeys = Array.from(dateKeySet).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+
+  return sortedKeys.map((dateKey) => {
+    const metrics = computeDailyDrawerMetrics(
+      sales,
+      utangPayments,
+      dateKey,
+      shifts,
+      adjustments
+    );
+    const shift = shifts.find((s) => s.dateKey === dateKey);
+    const snapshots = shift?.hourlySnapshots || [];
+    const { label, shortLabel, isToday } = formatDateKeyLabel(dateKey, todayKey);
+    return {
+      dateKey,
+      label,
+      shortLabel,
+      isToday,
+      salesCount: metrics.activeTransactionsCount,
+      voidedCount: metrics.voidedTransactionsCount,
+      grossSales: metrics.grossSalesToday,
+      cashCollected: metrics.netCashFromSalesAndUtang,
+      gcashCollected: metrics.gcashCollectedToday,
+      expectedCashInDrawer: metrics.expectedCashInDrawer,
+      hourlyChecksCount: snapshots.length,
+      manualChecksCount: snapshots.filter((snap) => snap.source === 'MANUAL').length,
+      isClosed: typeof metrics.actualClosingCashCounted === 'number',
+    };
+  });
+}
+
+export function formatHour12(hour24: number): string {
+  const normalized = ((hour24 % 24) + 24) % 24;
+  if (normalized === 0) return '12:00 AM';
+  if (normalized < 12) return `${normalized}:00 AM`;
+  if (normalized === 12) return '12:00 PM';
+  return `${normalized - 12}:00 PM`;
+}
+
+export function formatHourWindowLabel(hour: number): {
+  slotLabel: string;
+  checkpointLabel: string;
+} {
+  if (hour < 0) {
+    return {
+      slotLabel: 'Opening Float (Panukli)',
+      checkpointLabel: 'Store Opening',
+    };
+  }
+  const startLabel = formatHour12(hour);
+  const endLabel = formatHour12((hour + 1) % 24);
+  return {
+    slotLabel: `${startLabel} – ${endLabel}`,
+    checkpointLabel: `As of ${endLabel}`,
+  };
+}
+
+export interface HourlyCashTimelineRow {
+  hour: number; // -1 for Opening, 0-23 for hour block
+  slotLabel: string;
+  checkpointLabel: string;
+  transactionsCount: number;
+  voidedCount: number;
+  cashSalesInHour: number;
+  cashUtangInHour: number;
+  cashInInHour: number;
+  expensesOutInHour: number;
+  netCashInHour: number;
+  gcashInHour: number;
+  utangIssuedInHour: number;
+  grossSalesInHour: number;
+  cumulativeGrossSales: number;
+  expectedCashInHand: number;
+  hasActivity: boolean;
+  isCurrentHour: boolean;
+  autoSnapshot?: import('../types/pos').HourlyCashSnapshot;
+  manualSnapshots: import('../types/pos').HourlyCashSnapshot[];
+  latestManualSnapshot?: import('../types/pos').HourlyCashSnapshot;
+}
+
+/**
+ * Computes the complete Opening + Hour-by-Hour Cash-in-Hand audit timeline for a single dateKey.
+ * Shows exactly how much was made during each hour (e.g. 11 AM–12 PM, 12 PM–1 PM, 1 PM–2 PM)
+ * and the exact running Expected Cash in Hand at every hour checkpoint, paired with any
+ * saved AUTO or MANUAL cash-count snapshots.
+ */
+export function computeHourlyCashTimeline(params: {
+  dateKey: string;
+  sales: SaleTransaction[];
+  utangPayments: UtangPaymentTransaction[];
+  adjustments: CashDrawerAdjustment[];
+  shift?: DailyShiftRecord;
+  now?: Date;
+  showAll24Hours?: boolean;
+}): HourlyCashTimelineRow[] {
+  const {
+    dateKey,
+    sales,
+    utangPayments,
+    adjustments,
+    shift,
+    now = new Date(),
+    showAll24Hours = false,
+  } = params;
+
+  const openingFloat = roundCurrency(shift?.openingFloat || 0);
+  const snapshots = shift?.hourlySnapshots || [];
+  const todayKey = formatLocalDateKey(now);
+  const isToday = dateKey === todayKey;
+  const currentHour = now.getHours();
+
+  // Accumulate per-hour buckets (0..23)
+  const buckets = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    transactionsCount: 0,
+    voidedCount: 0,
+    cashSalesInHour: 0,
+    cashUtangInHour: 0,
+    cashInInHour: 0,
+    expensesOutInHour: 0,
+    gcashInHour: 0,
+    utangIssuedInHour: 0,
+    grossSalesInHour: 0,
+  }));
+
+  for (const sale of sales) {
+    if (!isSameLocalDay(sale.createdAt, dateKey)) continue;
+    const h = new Date(sale.createdAt).getHours();
+    if (h < 0 || h > 23) continue;
+    const b = buckets[h];
+    if (sale.voided) {
+      b.voidedCount += 1;
+      continue;
+    }
+    b.transactionsCount += 1;
+    b.cashSalesInHour += sale.cashCollected;
+    b.gcashInHour += sale.gcashCollected;
+    b.utangIssuedInHour += sale.utangAmount;
+    b.grossSalesInHour += sale.grandTotal;
+  }
+
+  for (const pay of utangPayments) {
+    if (!isSameLocalDay(pay.createdAt, dateKey)) continue;
+    const h = new Date(pay.createdAt).getHours();
+    if (h < 0 || h > 23) continue;
+    const b = buckets[h];
+    if (pay.paymentMethod === 'CASH') {
+      b.cashUtangInHour += pay.amountPaid;
+    } else {
+      b.gcashInHour += pay.amountPaid;
+    }
+  }
+
+  for (const adj of adjustments) {
+    if (!isSameLocalDay(adj.createdAt, dateKey)) continue;
+    const h = new Date(adj.createdAt).getHours();
+    if (h < 0 || h > 23) continue;
+    const b = buckets[h];
+    if (adj.type === 'CASH_IN') {
+      b.cashInInHour += adj.amount;
+    } else {
+      b.expensesOutInHour += adj.amount;
+    }
+  }
+
+  const snapshotsByHour = new Map<number, import('../types/pos').HourlyCashSnapshot[]>();
+  for (const snap of snapshots) {
+    const arr = snapshotsByHour.get(snap.hour) || [];
+    arr.push(snap);
+    snapshotsByHour.set(snap.hour, arr);
+  }
+  for (const arr of snapshotsByHour.values()) {
+    arr.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+  }
+
+  // Build Opening row first (hour = -1)
+  const openingSnaps = snapshotsByHour.get(-1) || [];
+  const openingManuals = openingSnaps.filter((s) => s.source === 'MANUAL');
+  const openingRow: HourlyCashTimelineRow = {
+    hour: -1,
+    slotLabel: 'Opening Float (Panukli)',
+    checkpointLabel: shift?.openedAt
+      ? `Opened ${new Date(shift.openedAt).toLocaleTimeString('en-PH', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })}`
+      : 'Store Opening',
+    transactionsCount: 0,
+    voidedCount: 0,
+    cashSalesInHour: 0,
+    cashUtangInHour: 0,
+    cashInInHour: 0,
+    expensesOutInHour: 0,
+    netCashInHour: 0,
+    gcashInHour: 0,
+    utangIssuedInHour: 0,
+    grossSalesInHour: 0,
+    cumulativeGrossSales: 0,
+    expectedCashInHand: openingFloat,
+    hasActivity: openingFloat > 0 || openingSnaps.length > 0,
+    isCurrentHour: false,
+    autoSnapshot: openingSnaps.find((s) => s.source === 'AUTO'),
+    manualSnapshots: openingManuals,
+    latestManualSnapshot: openingManuals[0],
+  };
+
+  let runningCash = openingFloat;
+  let runningGross = 0;
+  let minActiveHour = 24;
+  let maxActiveHour = -1;
+
+  const allHourRows: HourlyCashTimelineRow[] = buckets.map((b) => {
+    const cashSalesInHour = roundCurrency(b.cashSalesInHour);
+    const cashUtangInHour = roundCurrency(b.cashUtangInHour);
+    const cashInInHour = roundCurrency(b.cashInInHour);
+    const expensesOutInHour = roundCurrency(b.expensesOutInHour);
+    const netCashInHour = roundCurrency(
+      cashSalesInHour + cashUtangInHour + cashInInHour - expensesOutInHour
+    );
+    const gcashInHour = roundCurrency(b.gcashInHour);
+    const utangIssuedInHour = roundCurrency(b.utangIssuedInHour);
+    const grossSalesInHour = roundCurrency(b.grossSalesInHour);
+
+    runningCash = roundCurrency(runningCash + netCashInHour);
+    runningGross = roundCurrency(runningGross + grossSalesInHour);
+
+    const hourSnaps = snapshotsByHour.get(b.hour) || [];
+    const manualSnapshots = hourSnaps.filter((s) => s.source === 'MANUAL');
+    const autoSnapshot = hourSnaps.find((s) => s.source === 'AUTO');
+    const hasActivity =
+      b.transactionsCount > 0 ||
+      b.voidedCount > 0 ||
+      cashUtangInHour > 0 ||
+      gcashInHour > 0 ||
+      cashInInHour > 0 ||
+      expensesOutInHour > 0 ||
+      hourSnaps.length > 0;
+
+    if (hasActivity) {
+      if (b.hour < minActiveHour) minActiveHour = b.hour;
+      if (b.hour > maxActiveHour) maxActiveHour = b.hour;
+    }
+
+    const { slotLabel, checkpointLabel } = formatHourWindowLabel(b.hour);
+    return {
+      hour: b.hour,
+      slotLabel,
+      checkpointLabel,
+      transactionsCount: b.transactionsCount,
+      voidedCount: b.voidedCount,
+      cashSalesInHour,
+      cashUtangInHour,
+      cashInInHour,
+      expensesOutInHour,
+      netCashInHour,
+      gcashInHour,
+      utangIssuedInHour,
+      grossSalesInHour,
+      cumulativeGrossSales: runningGross,
+      expectedCashInHand: runningCash,
+      hasActivity,
+      isCurrentHour: isToday && b.hour === currentHour,
+      autoSnapshot,
+      manualSnapshots,
+      latestManualSnapshot: manualSnapshots[0],
+    };
+  });
+
+  if (showAll24Hours) {
+    return [openingRow, ...allHourRows];
+  }
+
+  // Show store operating hours (8 AM – 9 PM by default, expanded to cover any earlier/later activity or current hour)
+  const startHour = Math.min(8, minActiveHour < 24 ? minActiveHour : 8, isToday ? currentHour : 8);
+  const endHour = Math.max(
+    isToday ? Math.max(13, currentHour) : 20,
+    maxActiveHour >= 0 ? maxActiveHour : 18
+  );
+
+  const visibleHours = allHourRows.filter(
+    (row) => row.hasActivity || (row.hour >= startHour && row.hour <= endHour)
+  );
+
+  return [openingRow, ...visibleHours];
+}
+
+/**
+ * Automatically creates or updates the system AUTO hourly cash-in-hand checkpoint for `targetHour`
+ * on a DailyShiftRecord without ever overwriting manual physical cash counts or other hours.
+ */
+export function upsertAutoHourlySnapshot(params: {
+  existingShift?: DailyShiftRecord;
+  dateKey: string;
+  targetHour: number;
+  sales: SaleTransaction[];
+  utangPayments: UtangPaymentTransaction[];
+  adjustments: CashDrawerAdjustment[];
+  now?: Date;
+}): { shift: DailyShiftRecord; changed: boolean } {
+  const {
+    existingShift,
+    dateKey,
+    targetHour,
+    sales,
+    utangPayments,
+    adjustments,
+    now = new Date(),
+  } = params;
+
+  const baseShift: DailyShiftRecord = existingShift
+    ? {
+        ...existingShift,
+        hourlySnapshots: [...(existingShift.hourlySnapshots || [])],
+      }
+    : {
+        dateKey,
+        openingFloat: 0,
+        openedAt: now.toISOString(),
+        hourlySnapshots: [],
+      };
+
+  const timeline = computeHourlyCashTimeline({
+    dateKey,
+    sales,
+    utangPayments,
+    adjustments,
+    shift: baseShift,
+    now,
+    showAll24Hours: true,
+  });
+
+  const row = timeline.find((r) => r.hour === targetHour);
+  if (!row) {
+    return { shift: baseShift, changed: false };
+  }
+
+  const autoId = `auto-${dateKey}-h${targetHour}`;
+  const existingAuto = (baseShift.hourlySnapshots || []).find(
+    (s) => s.id === autoId || (s.source === 'AUTO' && s.hour === targetHour)
+  );
+
+  // Skip writing if identical auto snapshot already recorded
+  if (
+    existingAuto &&
+    existingAuto.openingFloat === roundCurrency(baseShift.openingFloat) &&
+    existingAuto.cashMadeThisHour === row.netCashInHour &&
+    existingAuto.gcashThisHour === row.gcashInHour &&
+    existingAuto.grossSalesThisHour === row.grossSalesInHour &&
+    existingAuto.expensesThisHour === row.expensesOutInHour &&
+    existingAuto.expectedCashInHand === row.expectedCashInHand
+  ) {
+    return { shift: baseShift, changed: false };
+  }
+
+  const nextSnapshot: import('../types/pos').HourlyCashSnapshot = {
+    id: autoId,
+    hour: targetHour,
+    recordedAt: now.toISOString(),
+    source: 'AUTO',
+    openingFloat: roundCurrency(baseShift.openingFloat),
+    cashMadeThisHour: row.netCashInHour,
+    gcashThisHour: row.gcashInHour,
+    grossSalesThisHour: row.grossSalesInHour,
+    expensesThisHour: row.expensesOutInHour,
+    expectedCashInHand: row.expectedCashInHand,
+  };
+
+  const filtered = (baseShift.hourlySnapshots || []).filter(
+    (s) => !(s.source === 'AUTO' && s.hour === targetHour)
+  );
+
+  return {
+    shift: {
+      ...baseShift,
+      hourlySnapshots: [...filtered, nextSnapshot],
+    },
+    changed: true,
+  };
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = String(val ?? '');
+  if (/[",\n\r]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+/**
+ * Builds a spreadsheet-ready CSV of sales transactions for permanent external archiving.
+ */
+export function buildTransactionsCsv(sales: SaleTransaction[]): string {
+  const headers = [
+    'Date',
+    'Time',
+    'Receipt No',
+    'Status',
+    'Payment Type',
+    'Customer',
+    'Items Sold',
+    'Total Qty',
+    'Subtotal (PHP)',
+    'Discount (PHP)',
+    'Grand Total (PHP)',
+    'Cash Collected (PHP)',
+    'GCash Collected (PHP)',
+    'Utang Added (PHP)',
+  ];
+  const rows = sales.map((s) => {
+    const dt = new Date(s.createdAt);
+    const dateStr = Number.isNaN(dt.getTime()) ? '' : formatLocalDateKey(dt);
+    const timeStr = Number.isNaN(dt.getTime())
+      ? ''
+      : dt.toLocaleTimeString('en-PH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const itemsDesc = s.items.map((i) => `${i.quantity}x ${i.name}`).join('; ');
+    return [
+      dateStr,
+      timeStr,
+      s.receiptNo,
+      s.voided ? 'VOIDED' : 'COMPLETED',
+      s.splitToUtang ? `${s.paymentType} + UTANG` : s.paymentType,
+      s.customerName || '',
+      itemsDesc,
+      s.totalItems,
+      s.subtotal.toFixed(2),
+      s.discount.toFixed(2),
+      s.grandTotal.toFixed(2),
+      s.cashCollected.toFixed(2),
+      s.gcashCollected.toFixed(2),
+      s.utangAmount.toFixed(2),
+    ].map(escapeCsvCell);
+  });
+  return [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+/**
+ * Builds a spreadsheet-ready CSV of the hourly cash-in-hand audit table for a selected day.
+ */
+export function buildHourlyAuditCsv(
+  dateKey: string,
+  timeline: HourlyCashTimelineRow[]
+): string {
+  const headers = [
+    'Date',
+    'Time Slot',
+    'Checkpoint',
+    'Active Sales',
+    'Voided Sales',
+    'Cash Made This Hour (PHP)',
+    'GCash This Hour (PHP)',
+    'Expenses Out (PHP)',
+    'Gross Sales This Hour (PHP)',
+    'Expected Cash in Hand (PHP)',
+    'Actual Cash Counted (PHP)',
+    'Variance Short/Over (PHP)',
+    'Cashier / Note',
+  ];
+  const rows = timeline.map((row) => {
+    const manual = row.latestManualSnapshot;
+    const noteText = manual
+      ? [manual.cashierName ? `Cashier: ${manual.cashierName}` : '', manual.note || '']
+          .filter(Boolean)
+          .join(' | ')
+      : row.autoSnapshot
+      ? 'Auto-Saved Checkpoint'
+      : '';
+    return [
+      dateKey,
+      row.slotLabel,
+      row.checkpointLabel,
+      row.transactionsCount,
+      row.voidedCount,
+      row.netCashInHour.toFixed(2),
+      row.gcashInHour.toFixed(2),
+      row.expensesOutInHour.toFixed(2),
+      row.grossSalesInHour.toFixed(2),
+      row.expectedCashInHand.toFixed(2),
+      manual && typeof manual.actualCashCounted === 'number'
+        ? manual.actualCashCounted.toFixed(2)
+        : '',
+      manual && typeof manual.variance === 'number' ? manual.variance.toFixed(2) : '',
+      noteText,
+    ].map(escapeCsvCell);
+  });
+  return [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+

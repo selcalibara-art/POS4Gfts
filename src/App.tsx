@@ -34,12 +34,14 @@ import {
   calculateCartTotals,
   computeCheckoutSettlement,
   computeUtangVoidOrRemove,
+  formatLocalDateKey,
   generateReceiptNumber,
   generateSevenDayStoreSimulation,
   mergeCatalogKeepNewBatch,
   mergeStoreCatalogWithImports,
   normalizeCustomerName,
   roundCurrency,
+  upsertAutoHourlySnapshot,
   type UtangVoidOrRemoveRequest,
 } from './utils/posLogic';
 import { CartPage } from './components/CartPage';
@@ -1089,6 +1091,68 @@ export default function App() {
     };
   }, [deviceAccessState, syncWithCloud]);
 
+  // Helper to attach an automatic hourly cash-in-hand checkpoint onto a shift record
+  const buildAutoHourlyShiftUpdate = useCallback(
+    (
+      storeSnapshot: {
+        shifts: DailyShiftRecord[];
+        sales: SaleTransaction[];
+        utangPayments: UtangPaymentTransaction[];
+        adjustments: CashDrawerAdjustment[];
+      },
+      eventDate: Date
+    ): { nextShifts: DailyShiftRecord[]; updatedShift: DailyShiftRecord } | null => {
+      const dateKey = formatLocalDateKey(eventDate);
+      const targetHour = eventDate.getHours();
+      const existingShift = storeSnapshot.shifts.find((s) => s.dateKey === dateKey);
+      const res = upsertAutoHourlySnapshot({
+        existingShift,
+        dateKey,
+        targetHour,
+        sales: storeSnapshot.sales,
+        utangPayments: storeSnapshot.utangPayments,
+        adjustments: storeSnapshot.adjustments,
+        now: eventDate,
+      });
+      if (!res.changed) return null;
+      const nextShifts = existingShift
+        ? storeSnapshot.shifts.map((s) => (s.dateKey === dateKey ? res.shift : s))
+        : [...storeSnapshot.shifts, res.shift];
+      return { nextShifts, updatedShift: res.shift };
+    },
+    []
+  );
+
+  // Automatic top-of-hour cash-in-hand checkpoint watcher (e.g. 12:00 PM, 1:00 PM, 2:00 PM)
+  useEffect(() => {
+    if (deviceAccessState !== 'APPROVED') return;
+
+    const checkHourlySnapshot = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = new Date();
+      const store = latestStoreRef.current;
+      const todayKey = formatLocalDateKey(now);
+      const existingShift = store.shifts.find((s) => s.dateKey === todayKey);
+      const hasTodayActivity =
+        Boolean(existingShift && existingShift.openingFloat > 0) ||
+        store.sales.some((s) => formatLocalDateKey(new Date(s.createdAt)) === todayKey) ||
+        store.utangPayments.some((u) => formatLocalDateKey(new Date(u.createdAt)) === todayKey) ||
+        store.adjustments.some((a) => formatLocalDateKey(new Date(a.createdAt)) === todayKey);
+      if (!hasTodayActivity) return;
+
+      const update = buildAutoHourlyShiftUpdate(store, now);
+      if (update) {
+        void saveDeltaToCloud(
+          { shifts: update.nextShifts },
+          { upsertShifts: [update.updatedShift] }
+        );
+      }
+    };
+
+    const timer = window.setInterval(checkHourlySnapshot, 60_000);
+    return () => window.clearInterval(timer);
+  }, [deviceAccessState, buildAutoHourlyShiftUpdate, saveDeltaToCloud]);
+
   // Keep L1 localStorage synced on any state update (deferred off interaction frame for 17k products)
   useEffect(() => {
     if (lastSavedProductsRef.current === products) return;
@@ -1375,14 +1439,25 @@ export default function App() {
       });
 
       const nextSales = [newSale, ...store.sales];
+      const hourlyShiftUpdate = buildAutoHourlyShiftUpdate(
+        {
+          shifts: store.shifts,
+          sales: nextSales,
+          utangPayments: store.utangPayments,
+          adjustments: store.adjustments,
+        },
+        new Date(nowIso)
+      );
       void saveDeltaToCloud(
         {
           products: nextProducts,
           sales: nextSales,
+          ...(hourlyShiftUpdate ? { shifts: hourlyShiftUpdate.nextShifts } : {}),
         },
         {
           upsertProducts: updatedProductsForCloud,
           upsertSales: [newSale],
+          ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
         }
       );
 
@@ -1396,7 +1471,7 @@ export default function App() {
         }, 120);
       }
     },
-    [saveDeltaToCloud]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud]
   );
 
   // Inventory Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push, memoized for React.memo)
@@ -1517,9 +1592,24 @@ export default function App() {
       };
 
       const nextUtangPayments = [newPayment, ...store.utangPayments];
+      const hourlyShiftUpdate = buildAutoHourlyShiftUpdate(
+        {
+          shifts: store.shifts,
+          sales: store.sales,
+          utangPayments: nextUtangPayments,
+          adjustments: store.adjustments,
+        },
+        new Date(newPayment.createdAt)
+      );
       void saveDeltaToCloud(
-        { utangPayments: nextUtangPayments },
-        { upsertUtangPayments: [newPayment] }
+        {
+          utangPayments: nextUtangPayments,
+          ...(hourlyShiftUpdate ? { shifts: hourlyShiftUpdate.nextShifts } : {}),
+        },
+        {
+          upsertUtangPayments: [newPayment],
+          ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
+        }
       );
       setActiveReceipt({ kind: 'UTANG_PAYMENT', payment: newPayment });
 
@@ -1529,7 +1619,7 @@ export default function App() {
         }, 120);
       }
     },
-    [saveDeltaToCloud]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud]
   );
 
   // Password-Protected Void / Remove Utang Handler (Write-Through: 0ms L1 + Fast Targeted L2 Push)
@@ -1557,11 +1647,25 @@ export default function App() {
         nextPartial.utangPayments = result.nextUtangPayments;
       }
 
+      const hourlyShiftUpdate = buildAutoHourlyShiftUpdate(
+        {
+          shifts: store.shifts,
+          sales: result.nextSales,
+          utangPayments: result.nextUtangPayments,
+          adjustments: store.adjustments,
+        },
+        new Date()
+      );
+      if (hourlyShiftUpdate) {
+        nextPartial.shifts = hourlyShiftUpdate.nextShifts;
+      }
+
       void saveDeltaToCloud(nextPartial, {
         upsertProducts: result.restoredProductsForCloud,
         upsertSales: result.upsertSales,
         deleteSaleIds: result.deleteSaleIds,
         deleteUtangPaymentIds: result.deleteUtangPaymentIds,
+        ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
       });
 
       if (request.kind === 'PAYMENT') {
@@ -1584,51 +1688,95 @@ export default function App() {
         showQuickNotice(`${verb} Utang receipt${stockMsg} (saved to Cloud).`);
       }
     },
-    [saveDeltaToCloud, showQuickNotice]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud, showQuickNotice]
   );
 
   // Shift & Cash Drawer Adjustment Handlers (Write-Through: 0ms L1 + Fast Targeted L2 Push)
   const handleUpdateShiftRecord = useCallback(
     (record: DailyShiftRecord) => {
       const currentShifts = latestStoreRef.current.shifts;
-      const exists = currentShifts.some((s) => s.dateKey === record.dateKey);
-      const nextShifts = exists
-        ? currentShifts.map((s) => (s.dateKey === record.dateKey ? record : s))
-        : [...currentShifts, record];
+      const existing = currentShifts.find((s) => s.dateKey === record.dateKey);
+      const mergedRecord: DailyShiftRecord = {
+        ...existing,
+        ...record,
+        hourlySnapshots:
+          record.hourlySnapshots !== undefined
+            ? record.hourlySnapshots
+            : existing?.hourlySnapshots || [],
+      };
+      const nextShifts = existing
+        ? currentShifts.map((s) => (s.dateKey === record.dateKey ? mergedRecord : s))
+        : [...currentShifts, mergedRecord];
 
-      void saveDeltaToCloud({ shifts: nextShifts }, { upsertShifts: [record] });
-      showQuickNotice(`Auto-saved shift cash drawer record for ${record.dateKey}.`);
+      void saveDeltaToCloud(
+        { shifts: nextShifts },
+        { upsertShifts: [mergedRecord] }
+      );
+      showQuickNotice(`Auto-saved shift & cash drawer log for ${record.dateKey}.`);
     },
     [saveDeltaToCloud, showQuickNotice]
   );
 
   const handleAddCashAdjustment = useCallback(
     (adj: Omit<CashDrawerAdjustment, 'id'>) => {
+      const store = latestStoreRef.current;
       const newAdj: CashDrawerAdjustment = {
         ...adj,
         id: `adj-${Date.now()}`,
       };
-      const nextAdjustments = [newAdj, ...latestStoreRef.current.adjustments];
+      const nextAdjustments = [newAdj, ...store.adjustments];
+      const hourlyShiftUpdate = buildAutoHourlyShiftUpdate(
+        {
+          shifts: store.shifts,
+          sales: store.sales,
+          utangPayments: store.utangPayments,
+          adjustments: nextAdjustments,
+        },
+        new Date(newAdj.createdAt)
+      );
       void saveDeltaToCloud(
-        { adjustments: nextAdjustments },
-        { upsertAdjustments: [newAdj] }
+        {
+          adjustments: nextAdjustments,
+          ...(hourlyShiftUpdate ? { shifts: hourlyShiftUpdate.nextShifts } : {}),
+        },
+        {
+          upsertAdjustments: [newAdj],
+          ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
+        }
       );
       showQuickNotice(`Auto-saved drawer entry: ${adj.reason}`);
     },
-    [saveDeltaToCloud, showQuickNotice]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud, showQuickNotice]
   );
 
   const handleDeleteCashAdjustment = useCallback(
     (adjId: string) => {
-      const nextAdjustments = latestStoreRef.current.adjustments.filter(
-        (a) => a.id !== adjId
-      );
+      const store = latestStoreRef.current;
+      const targetAdj = store.adjustments.find((a) => a.id === adjId);
+      const nextAdjustments = store.adjustments.filter((a) => a.id !== adjId);
+      const hourlyShiftUpdate = targetAdj
+        ? buildAutoHourlyShiftUpdate(
+            {
+              shifts: store.shifts,
+              sales: store.sales,
+              utangPayments: store.utangPayments,
+              adjustments: nextAdjustments,
+            },
+            new Date(targetAdj.createdAt)
+          )
+        : null;
       void saveDeltaToCloud(
-        { adjustments: nextAdjustments },
-        { deleteAdjustmentIds: [adjId] }
+        {
+          adjustments: nextAdjustments,
+          ...(hourlyShiftUpdate ? { shifts: hourlyShiftUpdate.nextShifts } : {}),
+        },
+        {
+          deleteAdjustmentIds: [adjId],
+          ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
+        }
       );
     },
-    [saveDeltaToCloud]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud]
   );
 
   const handlePrintZReading = useCallback((zReport: ZReadingReportData) => {
@@ -1671,14 +1819,25 @@ export default function App() {
       };
 
       const nextSales = store.sales.map((s) => (s.id === saleId ? voidedSale : s));
+      const hourlyShiftUpdate = buildAutoHourlyShiftUpdate(
+        {
+          shifts: store.shifts,
+          sales: nextSales,
+          utangPayments: store.utangPayments,
+          adjustments: store.adjustments,
+        },
+        new Date(targetSale.createdAt)
+      );
       void saveDeltaToCloud(
         {
           products: nextProducts,
           sales: nextSales,
+          ...(hourlyShiftUpdate ? { shifts: hourlyShiftUpdate.nextShifts } : {}),
         },
         {
           upsertProducts: restoredProductsForCloud,
           upsertSales: [voidedSale],
+          ...(hourlyShiftUpdate ? { upsertShifts: [hourlyShiftUpdate.updatedShift] } : {}),
         }
       );
 
@@ -1686,7 +1845,7 @@ export default function App() {
         `Voided sale ${targetSale.receiptNo} and restored ${targetSale.totalItems} items back to inventory.`
       );
     },
-    [saveDeltaToCloud, showQuickNotice]
+    [buildAutoHourlyShiftUpdate, saveDeltaToCloud, showQuickNotice]
   );
 
   const handleToggleAutoPrint = useCallback(

@@ -980,3 +980,251 @@ test('computeCatalogDelta and applyCatalogDelta compactly serialize & reconstruc
   assert.equal(restoredEdited?.stock, 42);
 });
 
+test('getAllRecordedDaysSummary discovers every historical transaction day without 7-day truncation', async () => {
+  const { getAllRecordedDaysSummary } = await import('./posLogic');
+  const refDate = new Date(2026, 11, 11, 14, 0, 0); // 2026-12-11
+  const oldSaleDate = new Date(2026, 9, 27, 10, 30, 0); // 2026-10-27 (45 days ago)
+  const midSaleDate = new Date(2026, 10, 15, 13, 15, 0); // 2026-11-15 (26 days ago)
+
+  const sales: SaleTransaction[] = [
+    {
+      id: 'sale-old-1',
+      receiptNo: '#FGS-2026-0001',
+      createdAt: oldSaleDate.toISOString(),
+      items: [],
+      totalItems: 2,
+      subtotal: 120,
+      discount: 0,
+      grandTotal: 120,
+      totalCapital: 80,
+      netProfit: 40,
+      paymentType: 'CASH',
+      amountTendered: 120,
+      cashCollected: 120,
+      gcashCollected: 0,
+      changeGiven: 0,
+      utangAmount: 0,
+      splitToUtang: false,
+      voided: false,
+    },
+    {
+      id: 'sale-mid-1',
+      receiptNo: '#FGS-2026-0002',
+      createdAt: midSaleDate.toISOString(),
+      items: [],
+      totalItems: 1,
+      subtotal: 85,
+      discount: 0,
+      grandTotal: 85,
+      totalCapital: 50,
+      netProfit: 35,
+      paymentType: 'GCASH',
+      amountTendered: 85,
+      cashCollected: 0,
+      gcashCollected: 85,
+      changeGiven: 0,
+      utangAmount: 0,
+      splitToUtang: false,
+      voided: false,
+    },
+  ];
+
+  const days = getAllRecordedDaysSummary(sales, [], [], [], refDate);
+  assert.equal(days.length, 3);
+  assert.deepEqual(
+    days.map((d) => d.dateKey),
+    ['2026-12-11', '2026-11-15', '2026-10-27']
+  );
+  assert.equal(days[0].isToday, true);
+  assert.equal(days[2].grossSales, 120);
+  assert.equal(days[2].cashCollected, 120);
+  assert.equal(days[1].gcashCollected, 85);
+});
+
+test('computeHourlyCashTimeline & upsertAutoHourlySnapshot compute Opening + 12PM/1PM running cash in hand and preserve manual checks', async () => {
+  const {
+    computeHourlyCashTimeline,
+    upsertAutoHourlySnapshot,
+    buildTransactionsCsv,
+    buildHourlyAuditCsv,
+  } = await import('./posLogic');
+
+  const dateKey = '2026-12-11';
+  const dt1130 = new Date(2026, 11, 11, 11, 30, 0).toISOString();
+  const dt1215 = new Date(2026, 11, 11, 12, 15, 0).toISOString();
+  const dt1240 = new Date(2026, 11, 11, 12, 40, 0).toISOString();
+  const dt1310 = new Date(2026, 11, 11, 13, 10, 0).toISOString();
+
+  const sales: SaleTransaction[] = [
+    {
+      id: 'h-sale-1',
+      receiptNo: '#FGS-2026-0101',
+      createdAt: dt1130,
+      items: [],
+      totalItems: 3,
+      subtotal: 250,
+      discount: 0,
+      grandTotal: 250,
+      totalCapital: 150,
+      netProfit: 100,
+      paymentType: 'CASH',
+      amountTendered: 250,
+      cashCollected: 250,
+      gcashCollected: 0,
+      changeGiven: 0,
+      utangAmount: 0,
+      splitToUtang: false,
+      voided: false,
+    },
+    {
+      id: 'h-sale-2',
+      receiptNo: '#FGS-2026-0102',
+      createdAt: dt1215,
+      items: [],
+      totalItems: 4,
+      subtotal: 300,
+      discount: 0,
+      grandTotal: 300,
+      totalCapital: 200,
+      netProfit: 100,
+      paymentType: 'CASH',
+      amountTendered: 300,
+      cashCollected: 300,
+      gcashCollected: 0,
+      changeGiven: 0,
+      utangAmount: 0,
+      splitToUtang: false,
+      voided: false,
+    },
+    {
+      id: 'h-sale-3',
+      receiptNo: '#FGS-2026-0103',
+      createdAt: dt1215,
+      items: [],
+      totalItems: 1,
+      subtotal: 50,
+      discount: 0,
+      grandTotal: 50,
+      totalCapital: 30,
+      netProfit: 20,
+      paymentType: 'GCASH',
+      amountTendered: 50,
+      cashCollected: 0,
+      gcashCollected: 50,
+      changeGiven: 0,
+      utangAmount: 0,
+      splitToUtang: false,
+      voided: false,
+    },
+  ];
+
+  const utangPayments: UtangPaymentTransaction[] = [
+    {
+      id: 'h-pay-1',
+      receiptNo: '#UTG-2026-0050',
+      createdAt: dt1310,
+      customerName: 'Aling Nena',
+      paymentMethod: 'CASH',
+      previousBalance: 100,
+      amountPaid: 100,
+      remainingBalance: 0,
+    },
+  ];
+
+  const adjustments = [
+    {
+      id: 'h-adj-1',
+      createdAt: dt1240,
+      type: 'EXPENSE_OUT' as const,
+      amount: 40,
+      reason: 'Plastic bags',
+    },
+  ];
+
+  const shift = {
+    dateKey,
+    openingFloat: 1000,
+    openedAt: new Date(2026, 11, 11, 8, 0, 0).toISOString(),
+    hourlySnapshots: [
+      {
+        id: 'manual-2026-12-11-h12-1',
+        hour: 12,
+        recordedAt: new Date(2026, 11, 11, 12, 58, 0).toISOString(),
+        source: 'MANUAL' as const,
+        openingFloat: 1000,
+        cashMadeThisHour: 260,
+        gcashThisHour: 50,
+        grossSalesThisHour: 350,
+        expensesThisHour: 40,
+        expectedCashInHand: 1510,
+        actualCashCounted: 1460,
+        variance: -50,
+        cashierName: 'Cashier A',
+        note: '1PM spot check',
+      },
+    ],
+  };
+
+  const timeline = computeHourlyCashTimeline({
+    dateKey,
+    sales,
+    utangPayments,
+    adjustments,
+    shift,
+    now: new Date(2026, 11, 11, 14, 0, 0),
+    showAll24Hours: true,
+  });
+
+  const opening = timeline.find((r) => r.hour === -1)!;
+  const hr11 = timeline.find((r) => r.hour === 11)!; // 11:00 AM - 12:00 PM (As of 12:00 PM)
+  const hr12 = timeline.find((r) => r.hour === 12)!; // 12:00 PM - 1:00 PM (As of 1:00 PM)
+  const hr13 = timeline.find((r) => r.hour === 13)!; // 1:00 PM - 2:00 PM (As of 2:00 PM)
+
+  assert.equal(opening.expectedCashInHand, 1000);
+  assert.equal(hr11.netCashInHour, 250);
+  assert.equal(hr11.expectedCashInHand, 1250);
+  assert.equal(hr12.netCashInHour, 260); // 300 cash - 40 expense
+  assert.equal(hr12.gcashInHour, 50);
+  assert.equal(hr12.grossSalesInHour, 350);
+  assert.equal(hr12.expectedCashInHand, 1510);
+  assert.equal(hr12.latestManualSnapshot?.variance, -50);
+  assert.equal(hr13.netCashInHour, 100);
+  assert.equal(hr13.expectedCashInHand, 1610);
+
+  // Automatic hourly snapshot creates AUTO checkpoint while keeping existing MANUAL spot check intact
+  const autoRes = upsertAutoHourlySnapshot({
+    existingShift: shift,
+    dateKey,
+    targetHour: 12,
+    sales,
+    utangPayments,
+    adjustments,
+    now: new Date(2026, 11, 11, 12, 59, 0),
+  });
+  assert.equal(autoRes.changed, true);
+  assert.equal(autoRes.shift.hourlySnapshots?.length, 2);
+  assert.ok(autoRes.shift.hourlySnapshots?.some((s) => s.source === 'MANUAL' && s.variance === -50));
+  assert.ok(autoRes.shift.hourlySnapshots?.some((s) => s.source === 'AUTO' && s.expectedCashInHand === 1510));
+
+  // Calling again with unchanged data is a no-op
+  const autoRepeat = upsertAutoHourlySnapshot({
+    existingShift: autoRes.shift,
+    dateKey,
+    targetHour: 12,
+    sales,
+    utangPayments,
+    adjustments,
+    now: new Date(2026, 11, 11, 12, 59, 30),
+  });
+  assert.equal(autoRepeat.changed, false);
+
+  // CSV exports produce valid headers & rows
+  const txCsv = buildTransactionsCsv(sales);
+  assert.ok(txCsv.includes('Receipt No,Status,Payment Type'));
+  assert.ok(txCsv.includes('#FGS-2026-0102'));
+  const auditCsv = buildHourlyAuditCsv(dateKey, timeline);
+  assert.ok(auditCsv.includes('Expected Cash in Hand (PHP)'));
+  assert.ok(auditCsv.includes('Cashier: Cashier A'));
+});
+
+

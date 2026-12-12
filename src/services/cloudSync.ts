@@ -371,6 +371,22 @@ export function createCanonicalStateSignature(state: FullStoreState): string {
             ? Number(sh.actualClosingCashCounted)
             : null,
         closingNote: String(sh.closingNote || '').trim(),
+        hourlySnapshots: [...(sh.hourlySnapshots || [])]
+          .map((snap) => ({
+            id: sanitizeSafeId(snap.id, 100),
+            hour: Number(snap.hour),
+            source: snap.source === 'MANUAL' ? 'MANUAL' : 'AUTO',
+            expectedCashInHand: Number(snap.expectedCashInHand || 0),
+            actualCashCounted:
+              snap.actualCashCounted !== undefined
+                ? Number(snap.actualCashCounted)
+                : null,
+            variance:
+              snap.variance !== undefined ? Number(snap.variance) : null,
+            cashierName: String(snap.cashierName || '').trim(),
+            note: String(snap.note || '').trim(),
+          }))
+          .sort((a, b) => a.id.localeCompare(b.id)),
       }))
       .sort((a, b) => a.dateKey.localeCompare(b.dateKey)),
     adjustments: [...state.adjustments]
@@ -578,6 +594,12 @@ export async function fetchStoreStateFromCloud(): Promise<{
         dateKey: normalizeDayKeyString(sh.dateKey),
         openedAt: sanitizeLocaleDateString(sh.openedAt),
         closedAt: sh.closedAt ? sanitizeLocaleDateString(sh.closedAt) : undefined,
+        hourlySnapshots: Array.isArray(sh.hourlySnapshots)
+          ? sh.hourlySnapshots.map((snap) => ({
+              ...snap,
+              recordedAt: sanitizeLocaleDateString(snap.recordedAt),
+            }))
+          : [],
       }))
     : [];
   const adjustments: CashDrawerAdjustment[] = Array.isArray(result.adjustments)

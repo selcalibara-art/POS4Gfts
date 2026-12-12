@@ -84,6 +84,23 @@ export interface CashDrawerAdjustment {
   reason: string;
 }
 
+export interface HourlyCashSnapshot {
+  id: string;
+  hour: number; // -1 for Opening Float check, 0-23 for hourly slots (e.g. 12 = 12:00 PM - 1:00 PM)
+  recordedAt: string; // ISO timestamp when saved
+  source: 'AUTO' | 'MANUAL';
+  openingFloat: number;
+  cashMadeThisHour: number;
+  gcashThisHour: number;
+  grossSalesThisHour: number;
+  expensesThisHour: number;
+  expectedCashInHand: number;
+  actualCashCounted?: number;
+  variance?: number;
+  cashierName?: string;
+  note?: string;
+}
+
 export interface DailyShiftRecord {
   dateKey: string; // YYYY-MM-DD
   openingFloat: number;
@@ -91,6 +108,7 @@ export interface DailyShiftRecord {
   closedAt?: string;
   actualClosingCashCounted?: number;
   closingNote?: string;
+  hourlySnapshots?: HourlyCashSnapshot[];
 }
 
 export interface CustomerUtangSummary {

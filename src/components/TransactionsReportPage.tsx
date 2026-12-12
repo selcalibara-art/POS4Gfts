@@ -17,23 +17,33 @@ import {
   Eye,
   EyeOff,
   AlertTriangle,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  History,
 } from 'lucide-react';
 import {
   CashDrawerAdjustment,
   DailyShiftRecord,
+  HourlyCashSnapshot,
   SaleTransaction,
   UtangPaymentTransaction,
   ZReadingReportData,
 } from '../types/pos';
 import {
+  buildTransactionsCsv,
   computeDailyDrawerMetrics,
+  formatDateKeyLabel,
   formatLocalDateKey,
   formatPHP,
+  getAllRecordedDaysSummary,
   getTodayLocalDateString,
   isSameLocalDay,
   isValidOwnerPassword,
 } from '../utils/posLogic';
 import { SalesAnalyticsChart } from './SalesAnalyticsChart';
+import { HourlyCashAuditPanel } from './HourlyCashAuditPanel';
 
 interface TransactionsReportPageProps {
   sales: SaleTransaction[];
@@ -95,6 +105,12 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
     closeVoidSaleModal();
   };
 
+  // Collapsible All Recorded Days Archive drawer + Owner-Protected Expense Delete modal
+  const [showAllDaysArchive, setShowAllDaysArchive] = useState(false);
+  const [deleteAdjTarget, setDeleteAdjTarget] = useState<CashDrawerAdjustment | null>(null);
+  const [deleteAdjPassword, setDeleteAdjPassword] = useState('');
+  const [deleteAdjError, setDeleteAdjError] = useState<string | null>(null);
+
   // Modals for Opening Float, Petty Cash Expense, and Closing Cash Count
   const [isFloatModalOpen, setIsFloatModalOpen] = useState(false);
   const [openingFloatStr, setOpeningFloatStr] = useState('1000');
@@ -110,28 +126,58 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
   const [closingCountStr, setClosingCountStr] = useState('');
   const [closingNote, setClosingNote] = useState('');
 
-  // Build last 7 days options for quick date switching
-  const recentDayOptions = useMemo(() => {
-    const opts: { key: string; label: string }[] = [];
-    const base = new Date();
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() - i);
-      const key = formatLocalDateKey(d);
-      const fmt = d.toLocaleDateString('en-PH', {
-        weekday: 'short',
-        month: 'short',
-        day: '2-digit',
-      });
-      opts.push({
-        key,
-        label: i === 0 ? `Today (${fmt})` : fmt,
-      });
-    }
-    return opts;
-  }, []);
+  // Discover EVERY recorded calendar day across all history (never truncated to 7 days)
+  const allRecordedDays = useMemo(
+    () =>
+      getAllRecordedDaysSummary(sales, utangPayments, shifts, adjustments),
+    [sales, utangPayments, shifts, adjustments]
+  );
+
+  // Ensure the dropdown always includes the currently selected calendar date (even if empty)
+  const dropdownDayOptions = useMemo(() => {
+    const exists =
+      selectedDateKey === 'ALL' ||
+      allRecordedDays.some((d) => d.dateKey === selectedDateKey);
+    if (exists) return allRecordedDays;
+    const { label, shortLabel, isToday } = formatDateKeyLabel(
+      selectedDateKey,
+      todayStr
+    );
+    return [
+      {
+        dateKey: selectedDateKey,
+        label,
+        shortLabel,
+        isToday,
+        salesCount: 0,
+        voidedCount: 0,
+        grossSales: 0,
+        cashCollected: 0,
+        gcashCollected: 0,
+        expectedCashInDrawer: 0,
+        hourlyChecksCount: 0,
+        manualChecksCount: 0,
+        isClosed: false,
+      },
+      ...allRecordedDays,
+    ].sort((a, b) => (a.dateKey < b.dateKey ? 1 : a.dateKey > b.dateKey ? -1 : 0));
+  }, [allRecordedDays, selectedDateKey, todayStr]);
+
+  const shiftSelectedDayBy = (deltaDays: number) => {
+    const baseKey = selectedDateKey === 'ALL' ? todayStr : selectedDateKey;
+    const [y, m, d] = baseKey.split('-').map(Number);
+    const next = new Date(y, m - 1, d + deltaDays);
+    setSelectedDateKey(formatLocalDateKey(next));
+  };
 
   const targetDateFilter =
     selectedDateKey === 'ALL' ? undefined : selectedDateKey;
+
+  const selectedDateLabel = useMemo(() => {
+    if (selectedDateKey === 'ALL') return 'All Recorded Days (Full History)';
+    const matched = dropdownDayOptions.find((d) => d.dateKey === selectedDateKey);
+    return matched ? matched.label : formatDateKeyLabel(selectedDateKey, todayStr).label;
+  }, [selectedDateKey, dropdownDayOptions, todayStr]);
 
   const metrics = useMemo(
     () =>
@@ -191,8 +237,66 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
       closedAt: currentShift?.closedAt,
       actualClosingCashCounted: currentShift?.actualClosingCashCounted,
       closingNote: currentShift?.closingNote,
+      hourlySnapshots: currentShift?.hourlySnapshots || [],
     });
     setIsFloatModalOpen(false);
+  };
+
+  const handleSaveHourlySnapshot = (snapshot: HourlyCashSnapshot) => {
+    const dateKey = targetDateFilter || todayStr;
+    const existingSnapshots = currentShift?.hourlySnapshots || [];
+    onUpdateShiftRecord({
+      dateKey,
+      openingFloat: currentShift?.openingFloat ?? metrics.openingFloat,
+      openedAt: currentShift?.openedAt || new Date().toISOString(),
+      closedAt: currentShift?.closedAt,
+      actualClosingCashCounted: currentShift?.actualClosingCashCounted,
+      closingNote: currentShift?.closingNote,
+      hourlySnapshots: [...existingSnapshots, snapshot],
+    });
+  };
+
+  const handleDeleteHourlySnapshot = (snapshotId: string) => {
+    const dateKey = targetDateFilter || todayStr;
+    const existingSnapshots = currentShift?.hourlySnapshots || [];
+    onUpdateShiftRecord({
+      dateKey,
+      openingFloat: currentShift?.openingFloat ?? metrics.openingFloat,
+      openedAt: currentShift?.openedAt || new Date().toISOString(),
+      closedAt: currentShift?.closedAt,
+      actualClosingCashCounted: currentShift?.actualClosingCashCounted,
+      closingNote: currentShift?.closingNote,
+      hourlySnapshots: existingSnapshots.filter((s) => s.id !== snapshotId),
+    });
+  };
+
+  const handleExportTransactionsCsv = (exportAll: boolean) => {
+    const targetSales = exportAll ? sales : filteredSales;
+    const csv = buildTransactionsCsv(targetSales);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = exportAll
+      ? `four-gifts-all-transactions-history-${todayStr}.csv`
+      : `four-gifts-transactions-${selectedDateKey === 'ALL' ? 'all' : selectedDateKey}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleConfirmDeleteAdj = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteAdjTarget) return;
+    if (!isValidOwnerPassword(deleteAdjPassword)) {
+      setDeleteAdjError(
+        'Incorrect owner password. Only the store owner password can delete a cash drawer entry.'
+      );
+      return;
+    }
+    onDeleteCashAdjustment(deleteAdjTarget.id);
+    setDeleteAdjTarget(null);
+    setDeleteAdjPassword('');
+    setDeleteAdjError(null);
   };
 
   const handleSaveExpenseAdjustment = (e: React.FormEvent) => {
@@ -235,7 +339,6 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
     overrideActualCount?: number
   ): ZReadingReportData => {
     const dateKey = targetDateFilter || todayStr;
-    const dayOpt = recentDayOptions.find((o) => o.key === dateKey);
     const actualCount =
       overrideActualCount !== undefined
         ? overrideActualCount
@@ -246,10 +349,7 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
         : undefined;
 
     return {
-      dateLabel:
-        selectedDateKey === 'ALL'
-          ? 'All Recorded Sessions'
-          : dayOpt?.label || dateKey,
+      dateLabel: selectedDateLabel,
       dateKey,
       openingFloat: metrics.openingFloat,
       cashSales: metrics.cashSalesToday,
@@ -282,6 +382,7 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
       closedAt: new Date().toISOString(),
       actualClosingCashCounted: counted,
       closingNote: closingNote.trim() || undefined,
+      hourlySnapshots: currentShift?.hourlySnapshots || [],
     });
     setIsClosingModalOpen(false);
     onPrintZReading(buildZReportData(counted));
@@ -289,31 +390,92 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
 
   return (
     <div className="space-y-6">
-      {/* Top Filter & Date Selection Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      {/* Top Filter & Permanent All-Days History Selection Bar */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h2 className="text-xl leading-7 font-semibold text-[#181818]">
-            Daily Cash Drawer, Shift Register &amp; Sales Summary
+            Daily Cash Drawer, Hourly Audit &amp; Permanent Sales History
           </h2>
           <p className="text-sm leading-5 font-normal text-neutral-500 mt-1">
-            Track store opening float (Panukli), sales, petty cash expenses, and closing Z-Reading cash count
+            All {allRecordedDays.length} recorded day{allRecordedDays.length === 1 ? '' : 's'} are saved permanently in Google Sheets — pick any past date or audit cash hour-by-hour
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Quick Prev / Date Picker / Next / Today Controls */}
+          <div className="inline-flex items-center bg-white border border-neutral-300 rounded-xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => shiftSelectedDayBy(-1)}
+              aria-label="Previous Day"
+              title="Previous Day"
+              className="p-2 text-neutral-600 hover:text-[#181818] hover:bg-neutral-100 border-r border-neutral-200"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <label className="relative inline-flex items-center px-2.5 py-1.5 gap-1.5 cursor-pointer">
+              <Calendar className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+              <span className="sr-only">Jump to any calendar date</span>
+              <input
+                id="jump-to-date-input"
+                type="date"
+                aria-label="Jump to any calendar date"
+                value={selectedDateKey === 'ALL' ? todayStr : selectedDateKey}
+                onChange={(e) => {
+                  if (e.target.value) setSelectedDateKey(e.target.value);
+                }}
+                className="text-xs leading-4 font-semibold text-[#181818] bg-transparent focus:outline-none cursor-pointer"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => shiftSelectedDayBy(1)}
+              aria-label="Next Day"
+              title="Next Day"
+              className="p-2 text-neutral-600 hover:text-[#181818] hover:bg-neutral-100 border-l border-neutral-200"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+
           <select
             aria-label="Select Shift Day to Inspect"
             value={selectedDateKey}
             onChange={(e) => setSelectedDateKey(e.target.value)}
-            className="px-3 py-2 text-sm leading-5 font-semibold bg-white border border-neutral-300 rounded-xl text-[#181818] focus:outline-none focus:ring-2 focus:ring-[#181818]"
+            className="px-3 py-2 text-sm leading-5 font-semibold bg-white border border-neutral-300 rounded-xl text-[#181818] focus:outline-none focus:ring-2 focus:ring-[#181818] max-w-xs"
           >
-            {recentDayOptions.map((opt) => (
-              <option key={opt.key} value={opt.key}>
-                Shift Day: {opt.label}
+            {dropdownDayOptions.map((opt) => (
+              <option key={opt.dateKey} value={opt.dateKey}>
+                {opt.label}
+                {opt.salesCount > 0 ? ` · ${opt.salesCount} sales (${formatPHP(opt.grossSales)})` : ''}
               </option>
             ))}
-            <option value="ALL">All Recorded Sessions (7-Day Combined)</option>
+            <option value="ALL">
+              All Recorded Days ({allRecordedDays.length} Days · Full History)
+            </option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => setShowAllDaysArchive((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-sm leading-5 font-semibold rounded-xl border whitespace-nowrap ${
+              showAllDaysArchive
+                ? 'bg-[#181818] text-white border-[#181818]'
+                : 'bg-white text-[#181818] border-neutral-300 hover:bg-neutral-50'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            <span>All Days Archive ({allRecordedDays.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleExportTransactionsCsv(selectedDateKey === 'ALL')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-sm leading-5 font-semibold bg-white hover:bg-neutral-50 text-[#181818] border border-neutral-300 rounded-xl whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export CSV</span>
+          </button>
 
           <button
             type="button"
@@ -321,10 +483,125 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
             className="inline-flex items-center gap-2 px-3 py-2 text-sm leading-5 font-semibold bg-[#181818] hover:bg-[#272727] text-white rounded-xl whitespace-nowrap"
           >
             <FileText className="w-4 h-4" />
-            <span>Print Z-Reading Report</span>
+            <span>Print Z-Reading</span>
           </button>
         </div>
       </div>
+
+      {/* Permanent All-Days History Archive Table (Collapsible) */}
+      {showAllDaysArchive && (
+        <section
+          aria-label="All Recorded Transaction Days Archive"
+          className="bg-white border border-neutral-200/90 rounded-2xl overflow-hidden"
+        >
+          <div className="p-4 sm:p-5 border-b border-neutral-200 bg-[#F6F6F4]/70 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base leading-6 font-semibold text-[#181818]">
+                Permanent Daily History Archive ({allRecordedDays.length} Recorded Days)
+              </h3>
+              <p className="text-xs leading-4 text-neutral-600 mt-0.5">
+                No past day is ever auto-deleted — every transaction and hourly cash count is archived in your Google Sheet.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleExportTransactionsCsv(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs leading-4 font-semibold bg-[#181818] hover:bg-[#272727] text-white rounded-lg"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Full History CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAllDaysArchive(false)}
+                aria-label="Close Daily History Archive"
+                className="p-1.5 text-neutral-500 hover:text-[#181818] rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto max-h-80 overflow-y-auto">
+            <table className="w-full text-left border-collapse">
+              <thead className="sticky top-0 bg-[#F6F6F4] border-b border-neutral-200 text-xs leading-4 font-medium text-neutral-500">
+                <tr>
+                  <th className="py-2.5 px-4 sm:px-6">Date</th>
+                  <th className="py-2.5 px-3 text-center">Sales</th>
+                  <th className="py-2.5 px-3 text-right">Gross Sales (₱)</th>
+                  <th className="py-2.5 px-3 text-right">Cash Collected (₱)</th>
+                  <th className="py-2.5 px-3 text-right">GCash (₱)</th>
+                  <th className="py-2.5 px-3 text-right">Expected Drawer (₱)</th>
+                  <th className="py-2.5 px-3 text-center">Hourly Checks</th>
+                  <th className="py-2.5 px-4 sm:px-6 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-neutral-200/80 text-sm leading-5">
+                {allRecordedDays.map((day) => {
+                  const isSelected = selectedDateKey === day.dateKey;
+                  return (
+                    <tr
+                      key={day.dateKey}
+                      className={isSelected ? 'bg-emerald-50/50' : 'hover:bg-[#F6F6F4]/60'}
+                    >
+                      <td className="py-3 px-4 sm:px-6 font-semibold text-[#181818] whitespace-nowrap">
+                        {day.label}
+                        {day.isClosed && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[11px] leading-4 bg-emerald-100 text-emerald-800 rounded font-semibold">
+                            Closed
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-center font-mono tabular-nums">
+                        {day.salesCount}
+                        {day.voidedCount > 0 && (
+                          <span className="text-xs text-rose-600 ml-1">
+                            ({day.voidedCount} void)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-[#181818]">
+                        {formatPHP(day.grossSales)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700">
+                        {formatPHP(day.cashCollected)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums text-blue-700">
+                        {formatPHP(day.gcashCollected)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono font-semibold tabular-nums text-[#181818]">
+                        {formatPHP(day.expectedCashInDrawer)}
+                      </td>
+                      <td className="py-3 px-3 text-center text-xs leading-4 text-neutral-600">
+                        {day.hourlyChecksCount > 0
+                          ? `${day.hourlyChecksCount} saved (${day.manualChecksCount} counted)`
+                          : '—'}
+                      </td>
+                      <td className="py-3 px-4 sm:px-6 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDateKey(day.dateKey);
+                            setShowAllDaysArchive(false);
+                          }}
+                          className={`px-3 py-1.5 text-xs leading-4 font-semibold rounded-lg ${
+                            isSelected
+                              ? 'bg-[#181818] text-white'
+                              : 'bg-[#F6F6F4] hover:bg-neutral-200 text-[#181818] border border-neutral-300'
+                          }`}
+                        >
+                          {isSelected ? 'Viewing' : 'Inspect Day'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Store Opening-to-Closing Shift Register Bar */}
       {selectedDateKey !== 'ALL' && (
@@ -499,6 +776,34 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
         </div>
       </div>
 
+      {/* Hourly Cash-in-Hand & Cashier Audit Panel */}
+      {selectedDateKey !== 'ALL' ? (
+        <HourlyCashAuditPanel
+          dateKey={selectedDateKey}
+          dateLabel={selectedDateLabel}
+          sales={sales}
+          utangPayments={utangPayments}
+          adjustments={adjustments}
+          shift={currentShift}
+          onSaveHourlySnapshot={handleSaveHourlySnapshot}
+          onDeleteHourlySnapshot={handleDeleteHourlySnapshot}
+        />
+      ) : (
+        <div className="bg-white border border-neutral-200/90 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-sm leading-5 text-neutral-700">
+            <span className="font-semibold text-[#181818]">Hourly Cash-in-Hand Audit:</span>{' '}
+            Select a specific date above to inspect Opening Float, hour-by-hour cash made (12:00 PM, 1:00 PM, etc.), and log physical drawer counts.
+          </div>
+          <button
+            type="button"
+            onClick={() => setSelectedDateKey(todayStr)}
+            className="px-3.5 py-2 text-xs leading-4 font-semibold bg-[#181818] hover:bg-[#272727] text-white rounded-xl"
+          >
+            Jump to Today&apos;s Hourly Audit
+          </button>
+        </div>
+      )}
+
       {/* Daily & Weekly Sales & Profit Chart */}
       <SalesAnalyticsChart
         sales={sales}
@@ -547,7 +852,12 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
                   <button
                     type="button"
                     aria-label={`Delete adjustment ${adj.reason}`}
-                    onClick={() => onDeleteCashAdjustment(adj.id)}
+                    title="Owner password required to remove drawer entry"
+                    onClick={() => {
+                      setDeleteAdjTarget(adj);
+                      setDeleteAdjPassword('');
+                      setDeleteAdjError(null);
+                    }}
                     className="p-1 text-neutral-400 hover:text-red-600"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -1106,6 +1416,95 @@ export const TransactionsReportPage: React.FC<TransactionsReportPageProps> = Rea
                 >
                   <RotateCcw className="w-4 h-4" />
                   <span>Confirm Void Sale</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 5: Owner-Password Protected Delete Cash Drawer Adjustment */}
+      {deleteAdjTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#181818]/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-adj-modal-title"
+        >
+          <div className="bg-white border border-neutral-200 rounded-2xl max-w-md w-full overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-neutral-200 bg-rose-50/70">
+              <div className="flex items-center gap-2">
+                <Lock className="w-5 h-5 text-rose-700" />
+                <h3
+                  id="delete-adj-modal-title"
+                  className="text-base leading-6 font-semibold text-[#181818]"
+                >
+                  Delete Petty Cash / Drawer Entry
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteAdjTarget(null);
+                  setDeleteAdjPassword('');
+                  setDeleteAdjError(null);
+                }}
+                aria-label="Close Delete Drawer Entry Modal"
+                className="p-1.5 text-neutral-500 hover:text-[#181818] rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmDeleteAdj} className="p-6 space-y-4">
+              <div className="p-3.5 bg-[#F6F6F4] border border-neutral-200 rounded-xl text-xs leading-5 text-neutral-700">
+                <div className="font-semibold text-[#181818]">
+                  {deleteAdjTarget.reason} ({formatPHP(deleteAdjTarget.amount)})
+                </div>
+                <div>Enter your store owner password to remove this cash drawer record.</div>
+              </div>
+              <div>
+                <label
+                  htmlFor="delete-adj-owner-password"
+                  className="block text-sm leading-5 font-semibold text-neutral-800 mb-1.5"
+                >
+                  Owner Password *
+                </label>
+                <input
+                  id="delete-adj-owner-password"
+                  type="password"
+                  value={deleteAdjPassword}
+                  onChange={(e) => {
+                    setDeleteAdjPassword(e.target.value);
+                    if (deleteAdjError) setDeleteAdjError(null);
+                  }}
+                  placeholder="Enter owner password..."
+                  autoFocus
+                  required
+                  className="w-full px-3.5 py-2.5 text-sm leading-5 font-medium border border-neutral-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#181818]"
+                />
+                {deleteAdjError && (
+                  <p role="alert" className="mt-2 text-xs leading-4 font-semibold text-rose-700">
+                    {deleteAdjError}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-neutral-200">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteAdjTarget(null);
+                    setDeleteAdjPassword('');
+                    setDeleteAdjError(null);
+                  }}
+                  className="px-3 py-2 text-sm leading-5 font-semibold text-neutral-600"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-rose-700 hover:bg-rose-800 text-white text-sm leading-5 font-semibold rounded-xl"
+                >
+                  Confirm Delete
                 </button>
               </div>
             </form>
